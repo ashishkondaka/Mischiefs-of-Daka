@@ -1,0 +1,219 @@
+// Tumblewick materials: every surface texture is painted here on the GPU, once, while the game loads. Nothing in this file runs per frame.
+// Joined in front of Shaders.msl (see ShaderSource). Which surface uses which picture, its size, gloss and depth are numbers in Materials.swift.
+//
+// To retouch a material: edit its paint function below. Each one gets `uv` (0...1, must tile) and fills in
+//   height     0 low ... 1 high; bumps and crevice shading are worked out from it
+//   tint       colour factor on the paint of the mesh, 1 = unchanged
+//   roughness  offset on the surface's own roughness, 0 = unchanged
+#include <metal_stdlib>
+using namespace metal;
+
+constexpr sampler repeatSampler(filter::linear, mip_filter::linear, address::repeat);
+constexpr sampler clampSampler(filter::linear, address::clamp_to_edge);
+
+// MARK: - Tiling noise
+
+float2 hash22(float2 p, float2 period) {
+    p = fmod(fmod(p, period) + period, period);
+    float3 q = fract(float3(p.xyx) * float3(0.1031, 0.1030, 0.0973)); q += dot(q, q.yzx + 33.33);
+    return fract((q.xx + q.yz) * q.zy);
+}
+float perlin(float2 p, float2 period) {
+    float2 i = floor(p), f = p - i, u = f * f * f * (f * (f * 6 - 15) + 10);
+    float4 g;
+    for (int k = 0; k < 4; k++) {
+        float2 o(k & 1, k >> 1); float a = hash22(i + o, period).x * 6.2831853;
+        g[k] = dot(float2(cos(a), sin(a)), f - o);
+    }
+    return mix(mix(g.x, g.y, u.x), mix(g.z, g.w, u.x), u.y);
+}
+float fbm(float2 uv, float2 base, int octaves) {
+    float a = 0.5, r = 0; float2 f = base;
+    for (int i = 0; i < octaves; i++) { r += a * perlin(uv * f + i * 7.0, f); a *= 0.52; f *= 2; }
+    return r;
+}
+float fbm(float2 uv, float base, int octaves) { return fbm(uv, float2(base), octaves); }
+float ridged(float2 uv, float2 base, int octaves) {
+    float a = 0.5, r = 0; float2 f = base;
+    for (int i = 0; i < octaves; i++) { float n = 1 - abs(perlin(uv * f + i * 5.0, f)) * 1.9; r += a * n * n; a *= 0.5; f *= 2; }
+    return r;
+}
+/// x = nearest distance, y = second nearest, z = random id of the nearest cell.
+float3 worley(float2 uv, float2 n) {
+    float2 p = uv * n, i = floor(p); float3 r(9, 9, 0);
+    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+        float2 c = i + float2(x, y), h = hash22(c, n); float d = length(c + 0.1 + 0.8 * h - p);
+        if (d < r.x) r = float3(d, r.x, h.x); else r.y = min(r.y, d);
+    }
+    return r;
+}
+float3 worley(float2 uv, float n) { return worley(uv, float2(n)); }
+float billow(float2 uv) {
+    float r = 0, a = 0.55, n = 6;
+    for (int i = 0; i < 4; i++) { r += a * (1 - saturate(worley(uv + i * 0.37, n).x)); a *= 0.5; n *= 2; }
+    return r;
+}
+float leafy(float2 uv) { return 1 - worley(uv, 24).x - 0.35 * worley(uv + 0.31, 48).x; }
+
+/// Chiselled planes: every cell is a tilted facet and the highest one wins.
+float facets(float2 uv, float n, float seed) {
+    float2 p = uv * n, i = floor(p); float best = -9;
+    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+        float2 c = i + float2(x, y), h = hash22(c + seed, float2(n)), k = hash22(c + seed + 17, float2(n)), d = p - (c + 0.1 + 0.8 * h);
+        best = max(best, 0.55 + 0.35 * k.x + dot(d, (k - 0.5) * 1.1) - 0.55 * dot(d, d));
+    }
+    return best;
+}
+/// Overlapping strokes (blades, leaves, fibres) at random angles. x = height, y = random id, z = along the stroke -1...1, w = across it.
+float4 strokes(float2 uv, float n, float halfLength, float halfWidth, float spread, float seed) {
+    float2 p = uv * n, i = floor(p); float4 best(0);
+    for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {
+        float2 c = i + float2(x, y), h = hash22(c + seed, float2(n)), k = hash22(c + seed + 31, float2(n)), d = p - (c + h);
+        float a = (k.x - 0.5) * spread; d = float2(d.x * cos(a) - d.y * sin(a), d.x * sin(a) + d.y * cos(a));
+        float l = d.y / halfLength; if (abs(l) >= 1) continue;
+        float w = d.x / (halfWidth * sqrt(1 - l * l) * (1 - 0.45 * l)); if (abs(w) >= 1) continue;
+        float top = 0.35 + 0.65 * k.y - 0.16 * w * w - 0.18 * l * l + 0.12 * l;
+        if (top > best.x) best = float4(top, h.x, l, w);
+    }
+    return best;
+}
+
+// MARK: - The materials (same order as MaterialLayer in Materials.swift)
+
+struct Paint { float height = 0.5; float3 tint = 1; float roughness = 0; };
+
+Paint turf(float2 uv) {
+    float4 a = strokes(uv, 26, 1.7, 0.30, 2.6, 0), b = strokes(uv + 0.37, 40, 1.6, 0.30, 5.0, 9); float under = 0.5 + fbm(uv, 7, 4);
+    Paint p; p.height = saturate(max(a.x, b.x * 0.72) * 0.85 + under * 0.15);
+    float id = a.x > b.x * 0.72 ? a.y : b.y;
+    p.tint = mix(float3(0.62, 0.74, 0.60), float3(1.24, 1.20, 1.02), smoothstep(0.15, 0.95, p.height)) * (0.90 + 0.20 * id);
+    p.tint *= mix(float3(1), float3(1.18, 1.05, 0.72), step(0.90, id));                              // the odd dry blade
+    p.roughness = 0.06 - 0.16 * p.height; return p;
+}
+Paint soil(float2 uv) {
+    float dirt = 0.5 + fbm(uv, 5, 6), fine = 0.5 + fbm(uv + 0.3, 34, 3);
+    float2 bent = uv + 0.010 * float2(fbm(uv, 9, 3), fbm(uv + 0.5, 9, 3));
+    float3 big = worley(bent, 9), small = worley(bent + 0.21, 23);
+    float stone = smoothstep(0.42, 0.20, big.x) * step(0.66, big.z), grit = smoothstep(0.40, 0.16, small.x) * step(0.55, small.z) * (1 - stone);
+    Paint p; p.height = saturate(0.24 + 0.30 * dirt + 0.10 * fine + stone * 0.42 + grit * 0.20);
+    p.tint = mix(float3(0.74, 0.70, 0.66), float3(1.16, 1.14, 1.10), smoothstep(0.25, 0.75, dirt)) * (0.88 + 0.24 * fine);
+    p.tint = mix(p.tint, float3(1.02, 1.06, 1.12) * (0.82 + 0.5 * big.z), stone * 0.75);
+    p.tint = mix(p.tint, float3(0.98, 1.0, 1.02) * (0.62 + 0.75 * small.z), grit * 0.6);
+    p.roughness = -0.24 * stone - 0.10 * grit; return p;
+}
+Paint rock(float2 uv) {                                                                              // bedded sandstone: layers along v, chipped edges, a few splits
+    float2 bent = uv + 0.040 * float2(fbm(uv, 4, 4), fbm(uv + 0.5, 4, 4));
+    float large = facets(bent, 4, 0), mid = facets(bent, 9, 5), fine = 0.5 + fbm(uv, 24, 4);
+    float beds = 0.5 + 1.1 * fbm(bent, float2(2, 9), 3), thin = 0.5 + fbm(bent + 0.3, float2(3, 30), 3), shelf = smoothstep(0.30, 0.46, beds) * 0.5 + smoothstep(0.56, 0.70, beds) * 0.5;
+    float3 w = worley(float2(bent.x, bent.y) + 0.04 * fbm(uv, 12, 3), float2(3, 6)); float crack = (1 - smoothstep(0.0, 0.055, w.y - w.x)) * smoothstep(0.06, 0.30, fbm(uv + 0.7, 4, 3));
+    float3 holes = worley(uv, 38); float pits = smoothstep(0.26, 0.06, holes.x) * step(0.6, holes.z);
+    Paint p; p.height = saturate(large * 0.30 + mid * 0.18 + shelf * 0.30 + thin * 0.12 + fine * 0.14 - crack * 0.30 - pits * 0.06);
+    p.tint = mix(float3(0.72, 0.75, 0.82), float3(1.17, 1.13, 1.06), smoothstep(0.26, 0.80, p.height)) * (0.90 + 0.20 * fine) * (0.93 + 0.14 * thin);
+    p.tint *= 1 - 0.38 * crack; p.roughness = 0.10 * fine - 0.10 * p.height + 0.1 * crack; return p;
+}
+Paint bark(float2 uv) {
+    float2 bent = uv + float2(0.045 * fbm(uv, float2(4, 3), 4), 0.03 * fbm(uv + 0.4, 4, 3));
+    float3 plate = worley(bent, float2(9, 3)); float groove = smoothstep(0.02, 0.32, plate.y - plate.x);
+    float fibre = ridged(bent, float2(22, 3), 3), fine = 0.5 + fbm(uv, float2(60, 9), 3);
+    Paint p; p.height = saturate(groove * 0.62 + fibre * 0.24 + fine * 0.12);
+    p.tint = mix(float3(0.46, 0.43, 0.42), float3(1.20, 1.15, 1.08), smoothstep(0.12, 0.85, p.height)) * (0.86 + 0.28 * plate.z);
+    p.roughness = 0.08 - 0.10 * p.height; return p;
+}
+Paint planks(float2 uv) {
+    float knots = 0; float2 bent = uv;
+    for (int k = 0; k < 3; k++) {
+        float2 c = hash22(float2(k, 3), float2(64)), d = fract(uv - c + 0.5) - 0.5; float r = length(d * float2(1, 0.42));
+        float pull = exp(-r * r * 900); knots = max(knots, pull); bent.x += d.x * exp(-r * r * 260) * -0.55;
+    }
+    float flow = bent.x + 0.022 * fbm(uv, float2(3, 2), 4), ring = 0.5 + 0.5 * sin(flow * 6.2831853 * 13 + 3.5 * fbm(uv + 0.2, float2(5, 1), 3));
+    float pore = smoothstep(0.52, 0.80, 0.5 + fbm(float2(flow, uv.y), float2(90, 5), 3)), wide = 0.5 + fbm(uv + 0.6, float2(4, 1), 3);
+    Paint p; p.height = saturate(0.42 + ring * 0.30 + wide * 0.14 - pore * 0.26 - knots * 0.28);
+    p.tint = mix(float3(0.76, 0.70, 0.64), float3(1.13, 1.12, 1.08), ring * 0.55 + wide * 0.45) * (1 - pore * 0.28) * (1 - knots * 0.55);
+    p.roughness = 0.10 * pore - 0.08 * ring; return p;
+}
+Paint weave(float2 uv) {
+    float n = 28; float2 q = uv * n + 0.05 * float2(fbm(uv, 7, 2), fbm(uv + 0.3, 7, 2)) * 4, i = floor(q), f = q - i - 0.5; bool over = fmod(i.x + i.y, 2.0) < 0.5;
+    float2 c = over ? f : f.yx; float across = 1 - pow(abs(c.x) * 2.05, 2.4), along = cos(c.y * 3.14159);
+    float ply = 0.5 + 0.5 * sin((c.y + c.x * 1.4) * 19), yarn = hash22(over ? float2(i.x, 7) : float2(i.y, 19), float2(n)).x;
+    Paint p; p.height = saturate(across * (0.30 + 0.62 * along) + 0.06 * ply);
+    p.tint = mix(float3(0.62), float3(1.12), smoothstep(0.05, 0.75, p.height)) * (0.90 + 0.20 * yarn) * (0.94 + 0.10 * ply) * (1 + 0.22 * fbm(uv + 0.2, 3, 3));
+    p.roughness = 0.06 * (1 - p.height); return p;
+}
+Paint leather(float2 uv) {
+    float2 bent = uv + 0.008 * float2(fbm(uv, 14, 3), fbm(uv + 0.5, 14, 3)); float3 g = worley(bent, 34), h = worley(bent + 0.4, 15);
+    float grain = smoothstep(0.02, 0.30, g.y - g.x), crease = smoothstep(0.0, 0.10, h.y - h.x), wear = 0.5 + fbm(uv, 4, 5);
+    Paint p; p.height = saturate(0.26 + grain * 0.34 + crease * 0.22 + 0.16 * wear);
+    p.tint = mix(float3(0.62, 0.58, 0.56), float3(1.22, 1.17, 1.10), saturate(p.height * 0.65 + wear * 0.45)); p.roughness = 0.12 - 0.26 * wear * grain; return p;
+}
+Paint brass(float2 uv) {
+    float3 d = worley(uv + 0.01 * fbm(uv, 8, 2), 11); float dent = smoothstep(0.0, 0.62, d.x), scratch = pow(saturate(0.5 + fbm(uv, float2(3, 80), 3)), 3.0), patina = smoothstep(0.02, 0.30, fbm(uv + 0.6, 5, 5));
+    Paint p; p.height = saturate(0.34 + dent * 0.42 + 0.05 * scratch - patina * 0.10);
+    p.tint = mix(float3(1.10, 1.05, 0.98), float3(0.50, 0.62, 0.52), patina * 0.62) * (0.94 + 0.14 * scratch);
+    p.roughness = -0.05 * dent + 0.30 * patina + 0.12 * scratch; return p;
+}
+Paint mushroomSkin(float2 uv) {
+    float silk = 0.5 + fbm(uv, float2(40, 5), 4), soft = 0.5 + fbm(uv + 0.4, 5, 5); float3 w = worley(uv + 0.02 * fbm(uv, 8, 3), 16);
+    float blister = smoothstep(0.42, 0.10, w.x) * step(0.62, w.z);
+    Paint p; p.height = saturate(0.30 + silk * 0.16 + soft * 0.24 + blister * 0.26);
+    p.tint = mix(float3(0.80, 0.76, 0.86), float3(1.16, 1.14, 1.10), soft * 0.7 + silk * 0.3) * (1 + 0.10 * blister);
+    p.roughness = -0.10 * blister + 0.10 * silk; return p;
+}
+Paint leaf(float2 uv) {
+    float4 a = strokes(uv, 9, 0.92, 0.46, 6.28, 0), b = strokes(uv + 0.43, 13, 0.92, 0.46, 6.28, 13); bool top = a.x > b.x * 0.76; float4 s = top ? a : b * float4(0.76, 1, 1, 1);
+    float rib = smoothstep(0.16, 0.0, abs(s.w)), side = smoothstep(0.55, 0.95, 0.5 + 0.5 * sin((abs(s.w) * 1.5 - s.z * 2.2) * 9));
+    Paint p; p.height = saturate(s.x * 0.92 - 0.05 * rib - 0.03 * side);
+    p.tint = mix(float3(0.42, 0.52, 0.50), float3(1.16, 1.14, 1.04), smoothstep(0.12, 0.85, s.x)) * (0.82 + 0.36 * s.y) * (1 + 0.16 * rib - 0.05 * side);
+    p.tint *= mix(float3(0.92, 1.0, 1.06), float3(1.10, 1.02, 0.84), s.y); p.roughness = s.x > 0 ? -0.10 + 0.12 * rib : 0.2; return p;
+}
+Paint plaster(float2 uv) {
+    float broad = 0.5 + fbm(uv, 4, 6), trowel = 0.5 + fbm(uv + 0.25 * fbm(uv, 3, 3), float2(5, 18), 4), chip = smoothstep(0.24, 0.05, worley(uv, 21).x) * step(0.72, worley(uv, 21).z);
+    Paint p; p.height = saturate(0.24 + broad * 0.30 + trowel * 0.28 - chip * 0.18);
+    p.tint = mix(float3(0.84, 0.83, 0.82), float3(1.12, 1.12, 1.11), broad * 0.6 + trowel * 0.4) * (1 - 0.18 * chip); p.roughness = 0.06 * trowel; return p;
+}
+Paint hair(float2 uv) {
+    float2 bent = uv + float2(0.03 * fbm(uv, float2(3, 2), 3), 0); float lock = 0.5 + 0.5 * sin(6.2831853 * (bent.x * 6 + 0.5 * fbm(uv, float2(4, 1), 2)));
+    float strand = 0.5 + fbm(bent, float2(64, 2), 4), fine = 0.5 + fbm(bent + 0.4, float2(150, 3), 2);
+    Paint p; p.height = saturate(0.16 + lock * 0.42 + strand * 0.28 + fine * 0.10);
+    p.tint = mix(float3(0.58, 0.55, 0.56), float3(1.24, 1.21, 1.15), saturate(lock * 0.42 + strand * 0.62)); p.roughness = -0.08 * strand; return p;
+}
+/// Stands in for the photographed setts: 8 across and 14 along, every other row half a stone further, moss between them.
+Paint cobble(float2 uv) {
+    float2 q = uv * float2(8, 14) + 0.10 * float2(fbm(uv, 16, 3), fbm(uv + 0.4, 16, 3)); float row = floor(q.y); q.x += 0.5 * fmod(row + 14, 2.0); float2 i = float2(floor(q.x), row), f = abs(q - i - 0.5);
+    float edge = min((0.5 - f.x) * 1.75, 0.5 - f.y), stone = smoothstep(0.05, 0.13, edge), id = hash22(i, float2(8, 14)).x, fine = 0.5 + fbm(uv, 30, 4);
+    Paint p; p.height = saturate(stone * (0.62 + 0.14 * id) + fine * 0.18);
+    p.tint = mix(float3(0.62, 0.68, 0.48), float3(1.05, 1.05, 1.06) * (0.90 + 0.18 * id), stone) * (0.88 + 0.24 * fine); p.roughness = 0.12 - 0.08 * stone; return p;
+}
+
+// MARK: - Turning paint into textures
+
+struct LayerParams { uint layer; float relief, crevice; uint slice; };         // relief: bump height over tile size
+
+kernel void paintMaterial(texture2d_array<float, access::write> tint [[texture(0)]], texture2d<float, access::write> height [[texture(1)]],
+                          constant LayerParams& u [[buffer(0)]], uint2 id [[thread_position_in_grid]]) {
+    float2 uv = (float2(id) + 0.5) / tint.get_width(); Paint p;
+    switch (u.layer) {
+    case 0: p = turf(uv); break;       case 1: p = soil(uv); break;    case 2: p = rock(uv); break;          case 3: p = bark(uv); break;
+    case 4: p = planks(uv); break;     case 5: p = weave(uv); break;   case 6: p = leather(uv); break;       case 7: p = brass(uv); break;
+    case 8: p = mushroomSkin(uv); break; case 9: p = leaf(uv); break;  case 10: p = plaster(uv); break;      case 12: p = cobble(uv); break;    default: p = hair(uv);
+    }
+    tint.write(float4(saturate(p.tint * 0.5), saturate(p.height)), id, u.slice); height.write(float4(p.height, p.roughness, 0, 0), id);
+}
+/// rg = slope / 4 + 0.5, b = roughness offset + 0.5, a = how open the spot is to the sky.
+kernel void finishMaterial(texture2d<float> height [[texture(0)]], texture2d_array<float, access::write> detail [[texture(1)]],
+                           constant LayerParams& u [[buffer(0)]], uint2 id [[thread_position_in_grid]]) {
+    float size = height.get_width(), e = 1 / size; float2 uv = (float2(id) + 0.5) / size;
+    #define H(o) height.sample(repeatSampler, uv + float2(o) * e).x
+    float h = H(float2(0)), hx = H(float2(1, 0)) - H(float2(-1, 0)), hy = H(float2(0, 1)) - H(float2(0, -1)), hidden = 0;
+    for (int ring = 1; ring <= 3; ring++) for (int k = 0; k < 8; k++) { float a = (k + ring * 0.33) * 0.7853982; hidden += max(H(float2(cos(a), sin(a)) * ring * ring * 1.6) - h, 0.0) / ring; }
+    float2 slope = float2(hx, hy) * 0.5 * size * u.relief;
+    detail.write(float4(saturate(slope * 0.25 + 0.5), saturate(height.read(id).y + 0.5), saturate(1 - hidden * u.crevice * 0.16)), id, u.slice);
+}
+kernel void buildNoise(texture2d<float, access::write> soft [[texture(0)]], texture2d<float, access::write> cells [[texture(1)]],
+                       uint2 id [[thread_position_in_grid]]) {
+    float size = soft.get_width(), e = 1 / size; float2 uv = (float2(id) + 0.5) / size;
+    float h = fbm(uv, 6, 6), hx = fbm(uv + float2(e, 0), 6, 6), hy = fbm(uv + float2(0, e), 6, 6);
+    soft.write(float4(saturate(0.5 + h * 1.1), saturate(0.5 + float2(hx - h, hy - h) * size * 0.022), saturate(billow(uv))), id);
+    float3 w = worley(uv + 0.012 * float2(fbm(uv, 12, 3), fbm(uv + 0.4, 12, 3)), 12);
+    float l = leafy(uv), lx = leafy(uv + float2(e, 0)), ly = leafy(uv + float2(0, e));
+    cells.write(float4(saturate((w.y - w.x) * 1.6), saturate(0.5 + float2(lx - l, ly - l) * size * 0.012), worley(uv, 24).z), id);
+}

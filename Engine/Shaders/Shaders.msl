@@ -1,0 +1,956 @@
+// Tumblewick scene shaders: sky, light and shadow, meshes, characters, water, grass and particles.
+// Compiled from source at launch together with Materials.msl (in front) and Screen.msl (after); struct layouts mirror RenderTypes.swift.
+
+constant bool kDithered [[function_constant(0)]];     // screen-door opacity (costs early depth rejection, so only when needed)
+constant bool kEncodeSRGB [[function_constant(1)]];   // target is not an _srgb format
+
+// MARK: - Shared layouts
+
+struct Vertex { float4 position, normal, color; };      // characters
+
+struct Frame {
+    float4x4 viewProj, viewProjClean, prevViewProj, invViewProj;   // jittered; not jittered; last frame's, not jittered; jittered inverse
+    float4x4 shadow0, shadow1;                                     // world -> shadow uv + depth
+    float4 camera;          // xyz, w = time
+    float4 cameraRight;     // xyz, w = last frame's time
+    float4 cameraUp;        // xyz, w = metres per pixel at 1 m
+    float4 focus;           // xyz, w = dt
+    float4 prevFocus;       // xyz, w = fog base height
+    float4 sunDir;          // xyz, w = shadow strength (0 = shadows off)
+    float4 sunColor;        // rgb, w = point light count
+    float4 ambientSky;      // rgb, w = star amount
+    float4 ambientGround;   // rgb, w = surface detail 0...1
+    float4 skyZenith;       // rgb, w = texture mip bias
+    float4 skyHorizon;      // rgb, w = dither phase
+    float4 fogColor;        // rgb, w = density
+    float4 blob;            // xyz ground point, w = radius (0 = none)
+    float4 volumeMin;       // light volume: corner, w = how damp the region is 0...1
+    float4 volumeScale;     // 1 / size, w = how strongly fixed lamps burn, 1 = as painted (0 = no volume)
+    float4 quality;         // x = shadow samples (0 = plain filter), y = reflection steps, z = picture planes per surface (1 or 2), w = layer of the wide shadow cascade
+    float4 shadowScale;     // shadow uv per metre near, far; z = metres of shadow depth, w = penumbra per metre of gap
+    float4 screen;          // pixels drawn, 1 / texture size
+    float4 air;             // x = how clear the sky is by day 0...1
+};
+struct Light { float4 positionRadius, color; };
+
+struct Instance {
+    float4 r0, r1, r2;      // current transform, rows
+    float4 p0, p1, p2;      // last frame's transform, rows
+    float4 tint;
+    float4 params;          // x flash, y glow, z flags, w cull size (0 = never shrinks away)
+};
+constant uint kMoving = 1, kHasGlow = 2, kGrounded = 4, kTree = 8, kMerged = 16;      // merged: distant scenery baked into one mesh (Horizon.swift)
+/// An id is an instance index in the low 20 bits, plus how far a dissolve between levels of detail is: 1...100 for the mesh coming in, + 128 for the one leaving.
+constant uint kIndexMask = 0xFFFFF;
+half dissolve(uint id) { uint k = id >> 20; return k == 0 ? 0.0h : (k > 128 ? -half(k - 128) : half(k)) / 100; }
+
+enum SurfaceKind { sMatte = 0, sGrass, sFoliage, sStone, sWood, sWater, sGlow, sCrystal, sMetal, sFabric, sMushroom, sCloud, sSkin, sHair, sLeather, sBark, sEye, sSnow, sIce, sPaving, sWet, sNeon, sPane, sHolo, sCobble };
+enum Layer { lTurf = 0, lSoil, lRock, lBark, lPlanks, lWeave, lLeather, lBrass, lMushroom, lLeaf, lPlaster, lHair };
+struct Style { float4 a, b, c, d; };                  // see GPUSurface in Materials.swift
+
+/// What the solid pass keeps for the screen effects: how much of the colour is sky light and how much is sun.
+struct MainOut {
+    half4 color [[color(0)]];
+    half2 motion [[color(1)]];
+    half2 share [[color(2)]];
+    half depth [[color(3)]];
+#ifdef RAYS
+    half3 sun [[color(4)]], lamp [[color(5)]];           // light still waiting for its traced shadow
+#endif
+};
+MainOut packOut(half3 c, half2 motion, half2 share, float depth) {
+    MainOut o; o.color = half4(clamp(c, 0.0h, 32.0h), 1); o.motion = motion; o.share = saturate(share); o.depth = half(min(depth, 2000.0));
+#ifdef RAYS
+    o.sun = 0; o.lamp = 0;
+#endif
+    return o;
+}
+
+constexpr sampler pictureSampler(filter::linear, mip_filter::linear, address::repeat, max_anisotropy(4));
+constexpr sampler shadowSampler(filter::linear, address::clamp_to_edge, compare_func::less_equal);
+constexpr sampler pointSampler(filter::nearest, address::clamp_to_edge);
+
+// MARK: - Small helpers
+
+float ign(float2 p) { return fract(52.9829189 * fract(dot(p, float2(0.06711056, 0.00583715)))); }
+float hash11(float n) { return fract(sin(n * 127.1) * 43758.5453); }
+float3 rowsPoint(float4 a, float4 b, float4 c, float3 p) { float4 q(p, 1); return float3(dot(a, q), dot(b, q), dot(c, q)); }
+/// Previous minus current position in UV units, which is what MetalFX expects once scaled to pixels.
+half2 motionOf(float3 cur, float3 prev) { return half2((prev.xy / prev.z - cur.xy / cur.z) * float2(0.5, -0.5)); }
+/// Fixed lamps, windows and signs fade by day; whatever moves keeps its own glow.
+half lampsNow(constant Frame& f) { return f.volumeScale.w > 0 ? half(f.volumeScale.w) : 1.0h; }
+half luma(half3 c) { return dot(c, half3(0.2126h, 0.7152h, 0.0722h)); }
+/// Point `i` of `n` spread evenly over the unit disc.
+float2 spiral(int i, int n, float turn) { float a = i * 2.3999632 + turn; return sqrt((i + 0.5) / n) * float2(cos(a), sin(a)); }
+
+/// World xz -> metres along the streets of Neverdusk: x to the right, y up the main street. Mirrors `City.at`.
+float2 streets(float2 xz) { float2 d = xz - float2(0, -246); return float2(dot(d, float2(0.87274, 0.48818)), dot(d, float2(0.48818, -0.87274))); }
+
+float3 wind(float3 p, float t, float sway) {
+    float phase = dot(p, float3(0.35, 0.12, 0.3)), gust = 0.65 + 0.35 * sin(t * 0.6 + p.x * 0.05 + p.z * 0.04);
+    return sway * gust * float3(0.15 * sin(t * 1.7 + phase) + 0.045 * sin(t * 4.3 + phase * 3.1) + 0.06,
+                                0.03 * sin(t * 3.1 + phase * 2.0),
+                                0.11 * sin(t * 1.3 + phase * 1.3) + 0.04 * sin(t * 3.7 + phase * 2.6));
+}
+
+// MARK: - Sky, fog
+
+half3 skyGradient(float3 d, constant Frame& f) {
+    float up = max(d.y, 0.0), s = saturate(dot(d, f.sunDir.xyz));
+    float3 c = mix(f.skyHorizon.rgb, f.skyZenith.rgb * 1.22, 1 - exp(-up * 6.5));
+    c = mix(c, f.fogColor.rgb, 0.55 * exp(-abs(d.y) * 9.0) + 0.3 * step(d.y, 0.0) * (1 - exp(d.y * 9.0)));
+    c += f.sunColor.rgb * (0.032 * pow(s, 5.0) + 0.12 * pow(s, 40.0));
+    return half3(c);
+}
+/// rgb = haze colour, a = amount.
+half4 fogAt(float3 p, constant Frame& f) {
+    float3 v = p - f.camera.xyz; float dist = length(v), s = saturate(dot(v / max(dist, 1e-3), f.sunDir.xyz));
+    float low = exp(-max(p.y - f.prevFocus.w, 0.0) * 0.09), far = max(dist - 6.0, 0.0);
+    float amount = 1 - exp(-far * f.fogColor.w * (0.25 + 0.65 * low));
+    float3 c = f.fogColor.rgb + f.sunColor.rgb * (0.05 * s * s + 0.14 * pow(s, 8.0));
+    return half4(half3(c), half(min(amount, 0.97)));
+}
+
+struct ScreenOut { float4 position [[position]]; float2 uv; };
+vertex ScreenOut screenVertex(uint vid [[vertex_id]]) {
+    float2 p(vid == 1 ? 3 : -1, vid == 2 ? -3 : 1);
+    return { float4(p, 0, 1), float2(p.x, -p.y) * 0.5 + 0.5 };
+}
+
+/// Curtains of light over the Skyhearth, seen from below: three folded ribbons high in the north and east. Only there, and only by night.
+float overHearth(constant Frame& f) { return (1 - smoothstep(-720.0, -650.0, f.camera.z)) * f.ambientSky.w; }
+half3 auroraLight(float3 d, constant Frame& f, texture2d<half> soft) {
+    float amount = overHearth(f); if (amount < 0.01 || d.y < 0.02) return 0;
+    float t = f.camera.w; half3 c = 0;
+    for (int i = 0; i < 3; i++) {
+        // Where the ray meets a tall sheet standing along a wandering line round the horizon.
+        float az = atan2(d.x, -d.z) + 0.9 * i - 0.7, el = d.y / max(length(d.xz), 1e-3), s = az * (1.5 + 0.35 * i) + i * 2.3;
+        float wander = float(soft.sample(repeatSampler, float2(s * 0.045 + t * 0.0012, 0.31 + 0.23 * i), level(3)).r) - 0.5, fold = float(soft.sample(repeatSampler, float2(s * 0.17 - t * 0.0021, 0.77 + 0.11 * i), level(3)).r) - 0.5;
+        float foot = 0.10 + 0.12 * i + wander * 0.40 + fold * 0.14, h = (el - foot) / (0.40 + 0.16 * i);
+        if (h < -0.05 || h > 1.6) continue;
+        half fine = soft.sample(repeatSampler, float2(s * 0.85 + fold * 0.9 + t * 0.0060, h * 0.030 + 0.2 * i), level(1)).r, broad = soft.sample(repeatSampler, float2(s * 0.075 - t * 0.0026, 0.12 + 0.3 * i), level(3)).a;
+        half body = half(smoothstep(-0.02, 0.06, h) * exp(-max(h, 0.0) * mix(4.6, 1.9, float(fine)))), rays = 0.30h + 0.70h * smoothstep(0.34h, 0.70h, fine);
+        half3 hue = mix(half3(0.10h, 0.46h, 0.34h), half3(0.16h, 0.17h, 0.40h), half(smoothstep(0.08, 0.80, h))) + half3(0.08h, 0.12h, 0.06h) * half(exp(-abs(h - 0.05) * 22.0));
+        c += hue * (body * rays * smoothstep(0.34h, 0.70h, broad) * (0.85h - 0.18h * i));
+    }
+    return c * half(amount);
+}
+fragment MainOut skyFragment(ScreenOut in [[stage_in]], constant Frame& f [[buffer(1)]], texture2d<half> soft [[texture(0)]]) {
+    float2 ndc = float2(in.uv.x, 1 - in.uv.y) * 2 - 1;
+    float4 far4 = f.invViewProj * float4(ndc, 0.0001, 1);
+    float3 d = normalize(far4.xyz / far4.w - f.camera.xyz), L = f.sunDir.xyz;
+    half3 c = skyGradient(d, f);
+    float t = f.camera.w, day = 1 - f.ambientSky.w * 0.75, s = dot(d, L), sunLuma = dot(f.sunColor.rgb, float3(0.33));
+    half3 lit = half3(mix(f.sunColor.rgb * 0.62, f.skyHorizon.rgb * 1.7, 0.45)), dark = half3(mix(f.skyHorizon.rgb, f.skyZenith.rgb, 0.50) * 0.88);
+    lit += half3(f.sunColor.rgb) * half(0.30 * pow(saturate(s), 6.0));
+
+    // Stars: one jittered point per cell on the direction cube, twinkling.
+    if (f.ambientSky.w > 0.01 && d.y > -0.1) {
+        float3 a = abs(d); float2 q = a.y > max(a.x, a.z) ? d.xz / a.y : (a.x > a.z ? d.zy / a.x : d.xy / a.z);
+        for (int layer = 0; layer < 2; layer++) {
+            float n = layer ? 90 : 42; float2 p = q * n + layer * 13.0, i = floor(p), h = hash22(i, float2(512));
+            float size = 0.05 + 0.09 * h.x * h.y, r = length(p - i - 0.2 - 0.6 * h);
+            float tw = 0.7 + 0.3 * sin(t * (1 + 3 * h.x) + h.y * 40);
+            c += half3(mix(float3(1, 0.85, 0.7), float3(0.7, 0.85, 1), h.x)) * half(f.ambientSky.w * tw * smoothstep(size, 0.0, r) * smoothstep(0.55, 1.0, h.y) * 3.0);
+        }
+    }
+    half calm = max(half(overHearth(f)), half(f.air.x)); half3 curtain = auroraLight(d, f, soft); c += curtain;                   // the sky over the Skyhearth is clearer than elsewhere
+    // Sun or moon disc with a soft corona.
+    // While the light hands over from sun to moon it stays just above the edge of the world; the disc sinks behind it.
+    s = dot(d, normalize(L - float3(0, 0.36 * smoothstep(0.29, 0.20, L.y), 0))); float disc = smoothstep(0.99925, 0.99955, s);
+    c += half3(f.sunColor.rgb) * half(disc * (4.5 / max(sunLuma, 0.8)) + 0.35 * pow(saturate(s), 420.0));
+
+    if (d.y > 0.0) {
+        // High drifting layer: a short march through parallax slices so edges look thick and lit from the sun's side.
+        float2 sunStep = L.xz / (L.y + 0.35) * 0.012;
+        half a = 0, shade = 0;
+        for (int i = 0; i < 4; i++) {
+            float2 uv = d.xz / (d.y + 0.16) * (0.085 + 0.0035 * i) + float2(t * 0.0011, t * 0.0006);
+            float lod = max(0.0, 1.5 - d.y * 4);
+            half n = soft.sample(repeatSampler, uv, level(lod)).a * 0.62h + soft.sample(repeatSampler, uv * 0.31 + 0.17, level(0)).r * 0.55h;
+            half dens = smoothstep(0.74h + 0.016h * i, 0.96h, n);
+            half toward = soft.sample(repeatSampler, uv + sunStep, level(lod + 1)).a;
+            half w = dens * (1 - a);
+            shade += w * saturate(0.72h + (n - toward * 0.62h - 0.30h) * 1.5h + 0.08h * i); a += w * 0.62h;
+        }
+        half keep = half(smoothstep(0.02, 0.24, d.y)) * a * half(day) * (1 - 0.75h * calm);
+        c = mix(c, mix(dark, lit, a > 0.001h ? saturate(shade / max(a, 0.05h) * 0.62h) : 0.0h), keep * 0.92h);
+    }
+    // Painted cumulus banks standing on the horizon: three layers, nearest in front.
+    float az = atan2(d.z, d.x) * 0.15915494;
+    for (int i = 0; i < 3; i++) {
+        float n = 5 - i, el = d.y * (4.2 - 0.9 * i);
+        float2 uv = float2(az * n + t * 0.00025 * (i + 1) + i * 0.37, 0.31 * i - el * 0.42);
+        half puff = soft.sample(repeatSampler, uv, level(1)).a, big = soft.sample(repeatSampler, float2(az * 2 + i * 0.21, 0.13 + 0.3 * i), level(3)).r;
+        half top = 0.10h + 0.75h * smoothstep(0.35h, 0.72h, big) - 0.12h * i - 0.34h * calm;
+        half edge = top + (puff - 0.62h) * 0.95h - half(max(el, 0.0));
+        half a = smoothstep(0.0h, 0.07h, edge) * smoothstep(-0.10h, 0.02h, half(d.y));
+        half up = soft.sample(repeatSampler, uv + float2(L.x * L.z > 0 ? 0.012 : -0.012, -0.035), level(2)).a;
+        half light = saturate(0.42h + (puff - up) * 2.4h + 0.55h * smoothstep(0.30h, 0.0h, edge));
+        half3 body = mix(dark, lit, light);
+        body = mix(body, half3(f.fogColor.rgb), saturate(0.66h - half(max(el, 0.0)) * 1.25h) * (0.85h - 0.12h * i));
+        c = mix(c, body + curtain * 0.35h, a * half(0.94 * mix(0.35, 1.0, day)));
+    }
+    // A sea of cloud far below the isles.
+    if (d.y < 0.02) {
+        float down = max(-d.y, 0.012); float2 uv = (f.camera.xz + d.xz * ((f.camera.y - f.prevFocus.w + 70) / down)) * 0.0022 + t * 0.0009;
+        float lod = clamp(log2(0.018 / down) + 1.0, 0.0, 7.0);
+        half n = soft.sample(repeatSampler, uv, level(lod)).a, m = soft.sample(repeatSampler, uv + L.xz * 0.012, level(lod)).a;
+        half3 sea = mix(dark, lit, saturate(0.45h + (n - m) * 2.2h + (n - 0.6h) * 0.9h));
+        c = mix(c, mix(half3(f.fogColor.rgb), sea, half(smoothstep(0.03, 0.42, -d.y)) * 0.85h), half(smoothstep(0.0, -0.05, d.y)) * 0.96h);
+    }
+    c = max(mix(half3(luma(c)), c, 1.0h + 0.32h * half(day)), 0.0h);
+    float4 cur = f.viewProjClean * float4(f.camera.xyz + d * 900, 1), prev = f.prevViewProj * float4(f.camera.xyz + d * 900, 1);
+    return packOut(c, motionOf(cur.xyw, prev.xyw), 0, 2000);
+}
+
+// MARK: - Shadows
+
+half pcf(depth2d_array<float> map, float3 s, uint slice, float spread, int taps) {
+    float texel = spread / map.get_width(), sum = 0;
+    if (taps == 9) { for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) sum += map.sample_compare(shadowSampler, s.xy + float2(x, y) * texel, slice, s.z, level(0)); return half(sum / 9); }
+    for (int i = 0; i < 4; i++) sum += map.sample_compare(shadowSampler, s.xy + (float2(i & 1, i >> 1) - 0.5) * texel, slice, s.z, level(0));
+    return half(sum * 0.25);
+}
+/// Sharp where things touch, soft where the caster is far away. `tilt` = tangent of the angle between surface and light, so wide kernels do not shade themselves.
+half softShadow(depth2d_array<float> map, float3 s, float tilt, float turn, constant Frame& f) {
+    int taps = int(f.quality.x), search = max(taps / 2, 4); float perMetre = f.shadowScale.x, range = f.shadowScale.z, gap = 0, found = 0;
+    for (int i = 0; i < search; i++) {
+        float2 o = spiral(i, search, turn + 1.3) * 0.22; float z = map.sample(pointSampler, s.xy + o * perMetre, 0, level(0)), d = (s.z - z) * range - length(o) * tilt - 0.02;
+        if (d > 0) { gap += d; found += 1; }
+    }
+    if (found == 0) return 1;
+    float radius = clamp(gap / found * f.shadowScale.w, 0.016, 0.26), sum = 0;
+    for (int i = 0; i < taps; i++) { float2 o = spiral(i, taps, turn) * radius; sum += map.sample_compare(shadowSampler, s.xy + o * perMetre, 0, s.z - length(o) * tilt / range, level(0)); }
+    return half(sum / taps);
+}
+/// Slow cloud shadows sweep over the isles.
+half cloudShade(float3 p, constant Frame& f, texture2d<half> soft) {
+    half clouds = soft.sample(repeatSampler, (p.xz + p.y * f.sunDir.xz / max(f.sunDir.y, 0.3)) * 0.0062 + f.camera.w * 0.0016, level(2)).r;
+    return mix(1.0h, mix(0.62h, 1.0h, smoothstep(0.40h, 0.56h, clouds)), half((1 - f.ambientSky.w) * (1 - f.air.x)));
+}
+/// `turn` < 0 asks for the cheap filter.
+half sunVisibility(float3 p, float3 n, float turn, constant Frame& f, depth2d_array<float> map, texture2d<half> soft) {
+    half v = cloudShade(p, f, soft);
+    if (f.sunDir.w <= 0) return v;
+    float facing = dot(n, f.sunDir.xyz), slope = saturate(1.15 - facing);
+    float3 s0 = (f.shadow0 * float4(p + n * (0.015 + 0.035 * slope), 1)).xyz, s1 = (f.shadow1 * float4(p + n * (0.05 + 0.14 * slope), 1)).xyz;
+    float e0 = max(abs(s0.x - 0.5), abs(s0.y - 0.5)) * 2, e1 = max(abs(s1.x - 0.5), abs(s1.y - 0.5)) * 2;
+    half near = 1, far = 1, w = half(smoothstep(0.86, 0.98, e0));
+    if (w < 1) near = turn < 0 ? pcf(map, s0, 0, 2.0, 4) : (f.quality.x > 0 ? softShadow(map, s0, clamp(sqrt(max(1 - facing * facing, 0.0)) / max(facing, 0.25), 0.05, 3.0), turn, f) : pcf(map, s0, 0, 1.7, 9));
+    if (w > 0 && e1 < 1) far = mix(pcf(map, s1, uint(f.quality.w), 1.4, 4), 1.0h, half(smoothstep(0.82, 0.99, e1)));
+    return v * mix(1.0h, mix(near, far, w), half(f.sunDir.w));
+}
+half blobShade(float3 p, half ny, constant Frame& f) {
+    if (f.blob.w <= 0) return 1;
+    float2 d = (p.xz - f.blob.xz) / f.blob.w; float r = length(d), h = abs(p.y - f.blob.y);
+    return 1 - 0.62h * half(smoothstep(1.15, 0.35, r) * smoothstep(0.55, 0.25, h)) * smoothstep(0.1h, 0.5h, ny);
+}
+
+// MARK: - Sky light, bounced light, lamps
+
+/// Baked while loading (see LightVolume.swift): sunlight bounced off the isles and dampness; which way the sky is open; glow of every fixed lamp.
+struct Volume { texture3d<half> bounce [[texture(5)]], open [[texture(6)]], glow [[texture(7)]]; };
+struct Around { half3 light; half open, damp; };
+
+Around aroundAt(float3 p, half3 n, constant Frame& f, Volume v) {
+    half sky = n.y * 0.5h + 0.5h; sky = sky * sky * (3 - 2 * sky);
+    half3 up = half3(f.ambientSky.rgb), down = half3(f.ambientGround.rgb); Around a; a.open = 1; a.damp = half(f.volumeMin.w);
+    if (f.volumeScale.w <= 0) { a.light = mix(down, up, sky) + half3(f.sunColor.rgb) * half3(0.055h, 0.05h, 0.035h) * (1 - sky); return a; }
+    float3 q = (p + float3(n) * 1.1 - f.volumeMin.xyz) * f.volumeScale.xyz;
+    half4 b = v.bounce.sample(clampSampler, q, level(0)), o = v.open.sample(clampSampler, q, level(0)); half3 g = v.glow.sample(clampSampler, q, level(0)).rgb;
+    half side = dot(n, o.xyz * 2 - 1);
+    a.open = saturate(o.a + side * 1.1h); a.damp = saturate(a.damp + b.a);
+    half3 bounced = half3(f.sunColor.rgb) * b.rgb * (1.15h - 0.75h * saturate(side * 1.6h + sky * 0.5h));
+    a.light = up * (sky * mix(0.95h, 1.75h, a.open)) + down * ((1 - sky) * mix(0.80h, 1.25h, o.a)) + bounced * 1.3h + g * half(f.volumeScale.w); return a;
+}
+struct Lamps { half3 light; half3 toward; };           // `toward` points at the strongest lamps, for one shared highlight
+Lamps pointLights(float3 p, half3 n, half wrap, constant Frame& f, constant Light* lights) {
+    Lamps o; o.light = 0; o.toward = 0; int count = int(f.sunColor.w);
+    for (int i = 0; i < count; i++) {
+        float3 d = lights[i].positionRadius.xyz - p; float d2 = dot(d, d), r = lights[i].positionRadius.w;
+        if (d2 > r * r) continue;
+        half3 l = half3(d * rsqrt(max(d2, 1e-4))); half x = half(d2 / (r * r)), nl = dot(n, l), fall = (1 - x) * (1 - x) / half(1 + d2 * 0.2);
+        half3 c = half3(lights[i].color.rgb) * fall; o.light += c * saturate((nl + wrap) / (1 + wrap)); o.toward += l * (luma(c) * saturate(nl + 0.2h));
+    }
+    return o;
+}
+
+// MARK: - Gloss
+
+/// GGX highlight for a light of brightness 1, on the same scale as `albedo * light`.
+half highlight(half3 n, half3 v, half3 l, half rough, half f0) {
+    half3 h = normalize(l + v), c = cross(n, h); half a = rough * rough, nh = saturate(dot(n, h)), x = nh * a, p = a / (dot(c, c) + x * x), lh = 1 - saturate(dot(l, h));
+    half fresnel = f0 + (1 - f0) * lh * lh * lh * lh * lh;
+    return min(p * p, 60.0h) * (rough * 0.25h + 0.25h) * fresnel;
+}
+/// x, y: share of f0 and of white that a surface reflects from all around it.
+half2 mirrorShare(half rough, half nv) {
+    half4 r = rough * half4(-1, -0.0275h, -0.572h, 0.022h) + half4(1, 0.0425h, 1.04h, -0.04h); half a = min(r.x * r.x, exp2(-9.28h * nv)) * r.x + r.y;
+    return half2(-1.04h, 1.04h) * a + r.zw;
+}
+/// What a glossy surface sees in a direction: the sky above, the isle below.
+half3 mirrored(half3 d, half rough, half3 around, constant Frame& f) {
+    half3 sharp = skyGradient(float3(d), f), low = half3(f.ambientGround.rgb) * 0.75h + around * 0.25h; sharp = mix(low, sharp, smoothstep(-0.22h - rough * 0.5h, 0.10h + rough * 0.5h, d.y));
+    return mix(sharp, around, smoothstep(0.25h, 0.85h, rough));
+}
+
+// MARK: - Neverdusk: windows, streets, signs
+
+half resolvable(float period, float footprint);
+float in01(half x) { return fract(float(x) * 7.31); }
+struct Pane { half3 light, wall; half glass; };
+/// Windows drawn by number. `q` counts windows across and up; `kind` 0 homes, 1 far towers, 2 shops, its fraction the share that is lit.
+Pane paneAt(float2 q, float kind, float seed, float2 wide, float t) {
+    float2 cell = floor(q + 1e-3), u = q - cell; float share = fract(kind), k = floor(kind); float2 h = hash22(cell + floor(seed * 251), float2(256)), g = hash22(cell + floor(seed * 251) + 57, float2(256));
+    float far = saturate(max(wide.x, wide.y) * 2.2 - 0.35); Pane o;
+    float2 e = min(u, 1 - u), rim = k == 1 ? float2(0.20, 0.24) : float2(0.045, 0.040), a = max(wide, 0.002); float open = saturate((e.x - rim.x) / a.x + 0.5) * saturate((e.y - rim.y) / a.y + 0.5);
+    if (k == 0) open *= 1 - (1 - saturate((abs(u.x - 0.5) - 0.018) / a.x + 0.5)) * 0.85;                                         // the bar down the middle
+    float on = step(h.x, share);
+    float3 warm = mix(float3(1.0, 0.52, 0.20), float3(1.0, 0.72, 0.42), h.y); if (g.y > 0.90) warm = float3(0.42, 0.72, 0.95) * (0.72 + 0.28 * step(0.5, fract(sin(floor(t * 5 + seed * 40)) * 91.7)));      // somebody is watching something
+    float3 room = warm * mix(0.42, 1.25, smoothstep(0.0, 0.9, u.y));
+    if (k == 0) {
+        float fold = 0.80 + 0.20 * sin(u.x * 70 + h.y * 20);
+        if (g.x < 0.34) room *= mix(1.0, 0.36 * fold, smoothstep(0.02, 0.0, min(u.x, 1 - u.x) - 0.14 - 0.16 * h.y));                 // curtains
+        else if (g.x < 0.52) room *= 0.45 + 0.55 * step(0.45, fract(u.y * 13));                                                     // blinds
+        float sway = 0.16 * sin(t * (0.13 + 0.1 * h.y) + h.y * 40); float2 b = u - float2(0.42 + 0.2 * h.y + sway, 0);
+        if (g.y < 0.24) { float who = min(length((b - float2(0, 0.56)) * float2(1, 1.1)) - 0.095, max(length((b - float2(0, 0.18)) * float2(0.95, 0.62)) - 0.19, b.y - 0.46)); room *= mix(0.10, 1.0, smoothstep(0.0, 0.03 + a.x, who)); }
+        else if (g.y < 0.36) {                                                                                                      // a cat on the sill
+            float2 c = u - float2(0.68, 0.10); float cat = min(length(c * float2(1, 0.8)) - 0.10, length(c - float2(0.02, 0.17)) - 0.062); cat = min(cat, max(abs(abs(c.x - 0.02) - 0.040) * 1.7 + (c.y - 0.262), 0.19 - c.y));
+            cat = min(cat, abs(length(c - float2(-0.13, 0.02 + 0.02 * sin(t * 1.3 + h.y * 9))) - 0.07) - 0.014 + step(0.05, c.y)); room *= mix(0.08, 1.0, smoothstep(0.0, 0.02 + a.x, cat));
+        } else if (g.y < 0.50) { float2 c = u - float2(0.26, 0.06); float leaf = length(c - float2(0.05 * sin(c.y * 24), 0.16)) - 0.09 - 0.03 * sin(atan2(c.y - 0.16, c.x) * 7); room *= mix(0.16, 1.0, smoothstep(0.0, 0.03 + a.x, min(leaf, max(abs(c.x) - 0.05, abs(c.y) - 0.07)))); }
+    } else if (k == 2) {                                                                                                            // shelves of small bright things
+        float2 s = float2(u.x * 9, u.y * 4), i = floor(s), v = fract(s) - 0.5; float2 z = hash22(i + cell * 9 + floor(seed * 97), float2(128));
+        float thing = max(abs(v.x) - 0.16 - 0.2 * z.x, abs(v.y + 0.5 - 0.35 * (0.4 + z.y)) - 0.35 * (0.4 + z.y));
+        room = warm * 1.15 * mix(1.0, 0.30, smoothstep(0.06, 0.0, thing) * saturate(1.4 - wide.x * 14)) * (0.55 + 0.6 * u.y); room *= 1 - 0.6 * step(0.90, fract(u.y * 4)) * saturate(1.4 - wide.x * 14);
+        room += warm * float3(0.10, 0.35, 0.40) * z.x * 0.4 * smoothstep(0.06, 0.0, thing);
+    }
+    float clear = (1 - 2 * rim.x) * (1 - 2 * rim.y) * 0.9;
+    o.light = half3(mix(room * on * open, warm * share * clear * 0.72, far)); o.glass = half(mix(open, clear, far)); o.wall = half3(mix(0.55 + 0.45 * h.y, 0.75, far)); return o;
+}
+
+/// Ground, walls and roofs of the city. `kind` 0 street slabs, 1 roofing, 2 grating, 3 the bed of the canal; props 4 and 5 for walls along x and z, 6 for roofs.
+half3 paved(float3 p, float3 n, half kind, half3 base, float fp, thread half& rough, thread half& joint) {
+    bool prop = kind > 3.5h; float2 q = prop ? p.xz : streets(p.xz); joint = 0;
+    if (prop ? kind < 5.5h : abs(n.y) < 0.6) {                                                   // cast panels, with streaks below every seam
+        float along = prop ? (kind > 4.5h ? p.z : p.x) : (abs(dot(n.xz, float2(0.87274, 0.48818))) > 0.7 ? q.y : q.x); float2 s = float2(along / 3.2, p.y / 1.6), i = floor(s), u = s - i; float2 e = min(u, 1 - u) * float2(3.2, 1.6), h = hash22(i, float2(97));
+        joint = half(smoothstep(0.035 + fp, 0.01, min(e.x, e.y))) * resolvable(0.16, fp); float run = 0.5 + 0.5 * sin(along * 9.1 + sin(along * 2.3) * 3), bolt = length(e - 0.16);
+        return base * half(0.82 + 0.26 * h.x) * (1 - 0.55h * joint) * half(1 - 0.30 * run * run * u.y * u.y) * (1 - 0.4h * half(smoothstep(0.045 + fp, 0.03, bolt)) * resolvable(0.10, fp));
+    }
+    if (kind > 1.5h && kind < 2.5h) { float2 u = fract(q * float2(1.6, 7)); joint = half(max(smoothstep(0.08, 0.02, min(u.x, 1 - u.x)) * 0.5, smoothstep(0.42, 0.50, abs(u.y - 0.5) + 0.12))) * resolvable(0.14, fp); rough = 0.42h; return base * (1 - 0.72h * joint); }
+    if (prop) kind = 1; float2 size = kind > 2.5h ? float2(3.2, 3.2) : (kind > 0.5h ? float2(1.1, 5.0) : float2(1.5, 0.75)); float2 s = q / size; if (kind < 0.5h) s.x += 0.5 * fmod(abs(floor(s.y)), 2.0);
+    float2 i = floor(s), u = s - i, e = min(u, 1 - u) * size, h = hash22(i, float2(113)); joint = half(smoothstep((kind > 0.5h && kind < 1.5h ? 0.05 : 0.028) + fp, 0.008, min(e.x, e.y))) * resolvable(0.12, fp);
+    rough += half(h.y - 0.5) * 0.12h; return base * half(0.80 + 0.40 * h.x) * (1 - 0.62h * joint);
+}
+
+/// Neon that is a little tired: a few tubes stutter, all of them hum.
+half stutter(half own, float t) {
+    float r = own * 37.0, hum = 0.94 + 0.06 * sin(t * 23 + r * 9); if (fract(r * 1.7) > 0.16) return half(hum);
+    float beat = floor(t * 11 + r), burst = step(0.80, hash11(floor(t * 0.45 + r) + r)); return half(hum * mix(1.0, step(0.45, hash11(beat)) * 0.85 + 0.15, burst));
+}
+
+// MARK: - Meshes
+
+struct MeshOut {
+    float4 position [[position]];
+    float3 world, local, cur, prev;
+    half3 normal, localNormal;
+    half4 color;
+    half3 blend;                 // ground contact, then how much rock and how much bare ground the corner vertices want
+    half4 tint [[flat]];
+    half dissolve [[flat]];      // > 0 coming in, < 0 leaving, 0 whole
+    half4 params [[flat]];       // flash, glow (negative = no lamp parts), hero-ness (moving), 1 = terrain
+    uint surface [[flat]];
+};
+
+struct PackedVertex { packed_float3 position; ushort kind; half sway; packed_half3 normal; half glow; uint color; };      // the world, 28 bytes
+Vertex unpack(PackedVertex v) {
+    if (v.kind / 1000 == sPane) return { float4(float3(v.position), v.kind * 0.001), float4(float3(half3(v.normal)), 0), float4(v.glow, v.sway, as_type<float>(v.color), 0) };      // see GPUVertex
+    float3 c = float3(v.color & 511, v.color >> 9 & 511, v.color >> 18 & 511) * exp2(float(v.color >> 27) - 24);
+    return { float4(float3(v.position), v.kind * 0.001), float4(float3(half3(v.normal)), v.sway), float4(c, v.glow) };
+}
+struct Placed { float3 world, prev, normal; };
+/// A fish made of light: circles its pivot (offset in the normal, xz) and beats its tail (colour w = 0 nose ... 1 tail).
+float3 swim(float3 p, Vertex v, float t) {
+    float2 r = -v.normal.xz; float a = t * 0.16 + sin(t * 0.21) * 0.25, c = cos(a), s = sin(a), tail = v.color.w;
+    r *= 1 + 0.045 * tail * sin(t * 3.1 - tail * 3.4 + v.normal.y * 9);
+    return float3(p.x + v.normal.x + r.x * c - r.y * s, p.y + 0.35 * sin(t * 0.5 + v.normal.y * 6.3), p.z + v.normal.z + r.x * s + r.y * c);
+}
+Placed place(Vertex v, Instance i, constant Frame& f) {
+    float3 lp = v.position.xyz, ln = v.normal.xyz; Placed o;
+    if (i.params.w > 0) {      // tiny scenery shrinks into the ground before it is culled
+        float d = distance(f.camera.xyz, float3(i.r0.w, i.r1.w, i.r2.w));
+        lp *= smoothstep(1.0, 1.7, i.params.w / max(d, 0.01) / 0.0052);
+    }
+    float3 a(i.r0.x, i.r1.x, i.r2.x), b(i.r0.y, i.r1.y, i.r2.y), c(i.r0.z, i.r1.z, i.r2.z);
+    float3x3 cof(cross(b, c), cross(c, a), cross(a, b));     // inverse-transpose up to scale: correct under non-uniform scale
+    o.normal = normalize(cof * ln * (dot(a, cof[0]) < 0 ? -1.0 : 1.0) + float3(0, 1e-8, 0));
+    o.world = rowsPoint(i.r0, i.r1, i.r2, lp); o.prev = rowsPoint(i.p0, i.p1, i.p2, lp);
+    if (v.normal.w > 0) { float3 now = o.world; o.world += wind(now, f.camera.w, v.normal.w); o.prev += wind(o.prev, f.cameraRight.w, v.normal.w); }
+    uint kind = uint(v.position.w + 0.5);
+    if (kind == sHolo) { o.prev = swim(o.prev, v, f.cameraRight.w); o.world = swim(o.world, v, f.camera.w); o.normal = float3(0, 1, 0); }
+    if (kind == sWater) {
+        float2 k = o.world.xz; float amp = 0.035 * saturate(o.normal.y * 4 - 3);
+        o.world.y += amp * (sin(k.x * 0.9 + f.camera.w * 1.3) + sin(k.y * 1.1 - f.camera.w * 1.1));
+        o.prev.y += amp * (sin(k.x * 0.9 + f.cameraRight.w * 1.3) + sin(k.y * 1.1 - f.cameraRight.w * 1.1));
+    }
+    return o;
+}
+MeshOut project(Placed p, Vertex v, constant Frame& f) {
+    MeshOut o; o.world = p.world; o.normal = half3(p.normal); o.localNormal = half3(v.normal.xyz); o.color = half4(v.color);
+    o.position = f.viewProj * float4(p.world, 1);
+    o.cur = (f.viewProjClean * float4(p.world, 1)).xyw; o.prev = (f.prevViewProj * float4(p.prev, 1)).xyw; return o;
+}
+
+vertex MeshOut meshVertex(uint vid [[vertex_id]], uint iid [[instance_id]], const device PackedVertex* verts [[buffer(0)]], constant Frame& f [[buffer(1)]],
+                          const device Instance* instances [[buffer(2)]], const device uint* ids [[buffer(3)]]) {
+    Vertex v = unpack(verts[vid]); uint id = ids[iid], index = id & kIndexMask; Instance i = instances[index]; uint flags = uint(i.params.z);
+    MeshOut o = project(place(v, i, f), v, f); o.tint = half4(i.tint);
+    float scale = length(float3(i.r0.x, i.r1.x, i.r2.x)); bool terrain = index == 0 && !(flags & kMoving);
+    o.local = terrain ? o.world : v.position.xyz * scale + (flags & kMoving ? 0.0 : fract(i.r0.w * 0.37 + i.r2.w * 0.73) * 17.0);
+    o.params = half4(half(i.params.x), half(i.params.y), flags & kMoving ? 1 : 0, terrain ? 1 : 0);
+    if (!(flags & kHasGlow)) o.params.y = -o.params.y;       // sign tells the fragment how to spread the glow
+    o.surface = uint(v.position.w + 0.5); o.dissolve = dissolve(id);
+    // Terrain corners shared by several kinds carry the mix in the fraction of position.w (see StaticScene.blendTerrain).
+    uint mixCode = uint(max(v.position.w - float(o.surface), 0.0) * 1000 + 0.5);
+    o.blend = half3(flags & kGrounded ? half(saturate(0.45 + v.position.y * scale * 1.4)) : 1.0h, o.surface == sStone ? 1.0h : 0.0h, o.surface == sMatte ? 1.0h : 0.0h);
+    if (mixCode > 0) { o.blend.y = half(mixCode % 21) / 20; o.blend.z = half(mixCode / 21) / 20; }
+    if (o.surface == sWood && flags & kTree) o.surface = sBark;
+    float number = flags & kMerged ? (v.position.w - float(o.surface)) / 0.49 : i.r0.w * 0.371 + i.r1.w * 0.613 + i.r2.w * 0.733;
+    if (o.surface >= sPaving) { o.blend.y = o.surface == sPaving ? o.color.a : half(fract(number + in01(o.color.b))); o.blend.z = 0; }     // paving: which kind; signs and windows: a number of their own
+    if (o.surface == sCobble) { o.local = float3(v.normal.w, 0, v.color.w); o.localNormal = half3(0, 1, 0); o.color.a = 0; o.blend.y = half(mixCode) / 20; }      // across and along the lane, see `TerrainKit.lane`
+    return o;
+}
+
+struct ShadowOut { float4 position [[position]]; };
+vertex ShadowOut shadowVertex(uint vid [[vertex_id]], uint iid [[instance_id]], const device PackedVertex* verts [[buffer(0)]], constant Frame& f [[buffer(1)]],
+                              const device Instance* instances [[buffer(2)]], const device uint* ids [[buffer(3)]], constant float4x4& light [[buffer(4)]]) {
+    return { light * float4(place(unpack(verts[vid]), instances[ids[iid] & kIndexMask], f).world, 1) };
+}
+
+// MARK: - Skinned characters
+
+struct Skin { uchar4 joints; ushort4 weights; };
+struct Bone { float4 r0, r1, r2, p0, p1, p2; };                                       // rows now, rows last frame
+constant int kMoves = 12;
+struct Morph { packed_half3 position[kMoves], normal[kMoves]; };                      // see FaceMove
+struct Character { float4 tint, params, expression[3], previous[3]; uint4 bones; };   // params as in Instance; previous expression; x = first bone, y = has morphs
+
+Placed bend(uint vid, Vertex v, Character c, const device Skin* skin, const device Bone* bones, const device Morph* morphs) {
+    float3 now = v.position.xyz, then = now, n = v.normal.xyz; Placed o; o.world = 0; o.prev = 0; o.normal = 0;
+    if (c.bones.y) {
+        for (int k = 0; k < kMoves; k++) {
+            float a = c.expression[k >> 2][k & 3], b = c.previous[k >> 2][k & 3]; if (a + b <= 0) continue;
+            float3 d = float3(half3(morphs[vid].position[k])); now += d * a; then += d * b; n += float3(half3(morphs[vid].normal[k])) * a;
+        }
+    }
+    Skin s = skin[vid]; float4 w = float4(s.weights); w /= max(w.x + w.y + w.z + w.w, 1.0);
+    for (int k = 0; k < 4; k++) {
+        if (w[k] <= 0) continue;
+        Bone b = bones[c.bones.x + s.joints[k]];
+        o.world += w[k] * rowsPoint(b.r0, b.r1, b.r2, now); o.prev += w[k] * rowsPoint(b.p0, b.p1, b.p2, then);
+        // Rotating by the cofactors keeps normals right even when a joint is squashed.
+        o.normal += w[k] * float3(dot(cross(b.r1.xyz, b.r2.xyz), n), dot(cross(b.r2.xyz, b.r0.xyz), n), dot(cross(b.r0.xyz, b.r1.xyz), n));
+    }
+    o.normal = normalize(o.normal + float3(0, 1e-8, 0)); return o;
+}
+vertex MeshOut skinnedVertex(uint vid [[vertex_id]], uint iid [[instance_id]], const device Vertex* verts [[buffer(0)]], constant Frame& f [[buffer(1)]], const device Character* characters [[buffer(2)]],
+                             const device Skin* skin [[buffer(6)]], const device Bone* bones [[buffer(7)]], const device Morph* morphs [[buffer(8)]]) {
+    Vertex v = verts[vid]; Character c = characters[iid]; MeshOut o = project(bend(vid, v, c, skin, bones, morphs), v, f);
+    o.local = v.position.xyz; o.tint = half4(c.tint); o.dissolve = 0; o.surface = uint(v.position.w + 0.5); o.blend = half3(half(1 - v.normal.w), 0, 0);      // hollow places, as inside a mouth, see no sky
+    o.params = half4(half(c.params.x), half(c.params.y) * (uint(c.params.z) & kHasGlow ? 1 : -1), 1, 0); return o;
+}
+vertex ShadowOut skinnedShadowVertex(uint vid [[vertex_id]], uint iid [[instance_id]], const device Vertex* verts [[buffer(0)]], const device Character* characters [[buffer(2)]], constant float4x4& light [[buffer(4)]],
+                                     const device Skin* skin [[buffer(6)]], const device Bone* bones [[buffer(7)]], const device Morph* morphs [[buffer(8)]]) {
+    return { light * float4(bend(vid, verts[vid], characters[iid], skin, bones, morphs).world, 1) };
+}
+
+// MARK: - Surfaces
+
+/// Triplanar fetch at an explicit mip chosen from the pixel footprint, so detail melts away before it can shimmer.
+half4 triplanar(texture2d<half> tex, float3 p, float3 w, float scale, float footprint, float bias) {
+    float lod = max(log2(footprint * scale * tex.get_width()) + bias, 0.0); p *= scale;
+    return tex.sample(repeatSampler, p.zy, level(lod)) * half(w.x) + tex.sample(repeatSampler, p.xz, level(lod)) * half(w.y) + tex.sample(repeatSampler, p.xy, level(lod)) * half(w.z);
+}
+/// Fades a pattern of `period` metres out as it nears two pixels.
+half resolvable(float period, float footprint) { return half(saturate(period / max(footprint, 1e-5) * 0.4 - 0.8)); }
+
+struct Pictures { texture2d_array<half> tint [[texture(3)]], detail [[texture(4)]], photoTint [[texture(10)]], photoDetail [[texture(11)]]; };      // photographs: see PhotoTextures.swift
+enum Photo { pBark = 0, pCobble };
+struct Spot { float3 p, dx, dy, n; float shrink; bool both; float3 at; };             // `at` = in the world; where, how it changes per pixel, which way it faces
+struct Look { half3 tint; half height, rough, open; float3 slope; };                  // slope = height gradient in the same space as `p`
+
+/// Projects a material picture along the two axes the surface faces most. `along` lays the grain along x instead of z on flat tops.
+Look picture(texture2d_array<half> tints, texture2d_array<half> details, Spot s, int layer, float perMetre, bool along) {
+    float3 a = abs(s.n); Look o; o.tint = 0; o.height = 0; o.rough = 0; o.open = 0; o.slope = 0; float total = 0;
+    int first = a.x > a.y && a.x > a.z ? 0 : (a.y > a.z ? 1 : 2), last = a.x < a.y && a.x <= a.z ? 0 : (a.y <= a.z ? 1 : 2), second = 3 - first - last; if (first == last) second = (first + 1) % 3;
+    for (int k = 0; k < (s.both ? 2 : 1); k++) {
+        int axis = k ? second : first; float w = k ? saturate((a[second] - 0.52) / 0.19) : 1; w = k ? w * w * 0.999 : 1;
+        if (w <= 0.01) continue;
+        int2 c = axis == 0 ? int2(2, 1) : (axis == 1 ? (along ? int2(2, 0) : int2(0, 2)) : int2(0, 1));
+        float2 uv = float2(s.p[c.x], s.p[c.y]) * perMetre + axis * 0.37, dx = float2(s.dx[c.x], s.dx[c.y]) * (perMetre * s.shrink), dy = float2(s.dy[c.x], s.dy[c.y]) * (perMetre * s.shrink);
+        half4 t = tints.sample(pictureSampler, uv, layer, gradient2d(dx, dy)), d = details.sample(pictureSampler, uv, layer, gradient2d(dx, dy));
+        half h = half(w); o.tint += t.rgb * 2 * h; o.height += t.a * h; o.rough += (d.b - 0.5h) * h; o.open += d.a * h;
+        float2 g = (float2(d.rg) - 0.5) * 4 * w; o.slope[c.x] += g.x; o.slope[c.y] += g.y; total += w;
+    }
+    half k = half(1 / total); o.tint *= k; o.height *= k; o.rough *= k; o.open *= k; o.slope /= total; return o;
+}
+Look picture(Pictures pic, Spot s, int layer, float perMetre, bool along = false) { return picture(pic.tint, pic.detail, s, layer, perMetre, along); }
+Look photograph(Pictures pic, Spot s, int layer, float perMetre, bool along = false) { return picture(pic.photoTint, pic.photoDetail, s, layer, perMetre, along); }
+/// Lets the higher of two pictures win near a border, so pebbles poke out of turf instead of fading into it.
+half border(half amount, half here, half there) { return smoothstep(-0.12h, 0.12h, amount * 1.24h - 0.62h + (there - here) * 0.5h * (1 - abs(amount * 2 - 1))); }
+void blend(thread Look& a, Look b, half t) { a.tint = mix(a.tint, b.tint, t); a.height = mix(a.height, b.height, t); a.rough = mix(a.rough, b.rough, t); a.open = mix(a.open, b.open, t); a.slope = mix(a.slope, b.slope, float(t)); }
+
+struct Material { half3 albedo, scatter, emit; half rough, metal, wrap, rim, through, sheen, coat, open, porous, even; float3 slope; };
+
+Material surfaceDetail(uint kind, half3 base, half ground, bool body, half2 bareRock, Spot s, half facing, float fp, half up, constant Style* styles, constant Frame& f, Pictures pic, texture2d<half> soft, texture2d<half> cells) {
+    Style y = styles[kind]; half k = half(f.ambientGround.w); float bias = f.skyZenith.w;
+    Material m; m.emit = 0; m.rough = half(y.a.z); m.metal = half(y.a.w); m.wrap = half(y.b.z); m.rim = half(y.b.w); m.scatter = half3(y.c.rgb); m.through = half(y.c.w);
+    m.sheen = half(y.d.x); m.coat = half(y.d.y); m.porous = 0; m.even = m.rough;
+    float3 w = pow(abs(s.n), 4.0); w /= (w.x + w.y + w.z); Look l; half strength = half(y.b.x);
+    switch (kind) {
+    case sGrass: case sStone: case sMatte: {
+        if (kind == sMatte && ground < 0.5h) { l = picture(pic, s, lPlaster, y.a.y); if (body) { l.tint = mix(l.tint, half3(1), 0.75h); l.slope *= 0.2; l.open = 1; } m.albedo = base; m.porous = 0.4h; break; }
+        // Terrain: turf, rock and trodden earth, each corner of the mesh asking for its own mix.
+        half macro = soft.sample(repeatSampler, s.p.xz * 0.021 + s.p.y * 0.013, level(1)).r - 0.5h, mid = soft.sample(repeatSampler, s.p.xz * 0.13 + s.p.y * 0.11, level(max(log2(fp * 0.13 * 512) + bias, 0.0))).r - 0.5h;
+        half rock = bareRock.x, bare = bareRock.y, turf = saturate(1 - rock - bare);
+        if (ground > 0.5h) {
+            half rag = mid * 0.9h; turf = saturate(turf + rag * step(0.02h, turf) * step(turf, 0.98h));
+            half steep = smoothstep(0.80h, 0.60h, up + mid * 0.5h) * turf; rock += steep * 0.35h; bare += steep * 0.65h; turf -= steep;
+        }
+        half sum = max(turf + rock + bare, 0.01h); turf /= sum; rock /= sum; bare /= sum;
+        l.tint = 1; l.height = 0; l.rough = 0; l.open = 1; l.slope = 0; bool any = false; half3 c = base;
+        half3 earth = kind == sGrass ? mix(half3(0.22h, 0.135h, 0.080h), half3(0.36h, 0.25h, 0.155h), saturate(0.5h + mid * 1.5h)) : base;
+        if (kind == sGrass) earth = mix(earth, base, smoothstep(-0.12h, 0.06h, (base.r - base.g) / max(max(base.r, base.g), 0.02h)));      // corners painted as path stay path
+        if (bare > 0.02h) { l = picture(pic, s, lSoil, 1 / 1.7); c = earth * (1 + macro * 0.35h + mid * 0.45h); any = true; m.rough = 0.80h; m.wrap = 0.26h; }
+        if (rock > 0.02h) {
+            Look r = picture(pic, s, lRock, y.a.y * (kind == sStone ? 1 : 0.4)); half t = any ? border(rock / max(rock + bare, 0.01h), l.height, r.height) : 1.0h;
+            half band = half(sin((s.p.y * 2.1 + float(mid) * 5.5) * 3.1) * 0.5 + sin((s.p.y * 2.1 + float(mid) * 5.5) * 7.7 + 1.3) * 0.3) * (1 - half(w.y)) * resolvable(0.45, fp);
+            half3 stone = (kind == sGrass ? earth * 1.15h : base) * (1 + macro * 0.45h + mid * 0.35h + band * 0.12h) * mix(half3(0.90h, 0.96h, 1.10h), half3(1.10h, 1.01h, 0.88h), saturate(0.5h + mid * 2.0h));
+            stone = mix(stone, luma(stone) * half3(1.02h, 1.18h, 0.80h), 0.32h * smoothstep(0.55h, 0.9h, up) * smoothstep(0.0h, 0.18h, mid));      // lichen on the tops
+            if (any) blend(l, r, t); else l = r;
+            c = mix(c, stone, t); any = true; m.rough = mix(m.rough, 0.68h, t); m.rim = 0.22h; m.wrap = mix(m.wrap, 0.20h, t);
+        }
+        if (turf > 0.02h) {
+            Look g = picture(pic, s, lTurf, 1 / 1.35); half t = any ? border(turf, l.height, g.height + 0.12h) : 1.0h, v = mid * 0.8h + macro * 2.6h;
+            half3 green = kind == sGrass ? base * mix(half3(1), half3(0.62h, 0.86h, 0.90h), smoothstep(0.62h, 1.05h, base.r / max(base.g, 0.02h))) : base * half3(0.72h, 1.05h, 0.55h);      // turf beside a path is dry, not yellow
+            green *= mix(half3(0.78h, 0.95h, 1.04h), half3(1.09h, 1.02h, 0.78h), saturate(0.5h + v)) * (1 + mid * 0.45h);
+            if (any) blend(l, g, t); else l = g;
+            c = mix(c, green, t); m.rough = mix(m.rough, 0.72h, t); m.wrap = mix(m.wrap, 0.38h, t); m.through *= t; m.scatter *= t; m.sheen = 0.25h * t;
+        } else { m.through = 0; m.scatter = 0; m.sheen = 0; }
+        m.albedo = c; m.porous = 1; break;
+    }
+    case sFoliage: {
+        l = picture(pic, s, lLeaf, y.a.y); half c = triplanar(soft, s.p, w, 0.22, fp, bias).r - 0.5h;
+        m.albedo = base * (1 + c * 0.70h) * mix(half3(0.88h, 0.98h, 1.10h), half3(1.13h, 1.04h, 0.76h), saturate(0.5h + c * 1.8h)); break;
+    }
+    case sWood: case sBark: {
+        l = kind == sBark ? photograph(pic, s, pBark, y.a.y, w.y > 0.5) : picture(pic, s, int(y.a.x), y.a.y, w.y > 0.5); half big = triplanar(soft, s.p, w, 0.18, fp, bias).r - 0.5h;
+        m.albedo = base * (1 + big * 0.45h); m.porous = 0.7h; break;
+    }
+    case sMushroom: {
+        l = picture(pic, s, lMushroom, y.a.y); half spots = triplanar(cells, s.p, w, 0.05, fp, bias).r, top = smoothstep(0.15h, 0.6h, half(s.n.y)), spot = smoothstep(0.62h, 0.74h, spots) * top;
+        half gills = half(sin(atan2(s.p.z, s.p.x) * 46)) * smoothstep(-0.25h, -0.7h, half(s.n.y)) * resolvable(0.09, fp);
+        m.albedo = mix(base * (1 + gills * 0.26h), half3(0.90h, 0.86h, 0.76h), spot * 0.55h * k); m.emit = base * 0.09h; break;
+    }
+    case sCrystal: {
+        l = picture(pic, s, lRock, y.a.y); half4 vein = triplanar(cells, s.p, w, 0.11, fp, bias);
+        half glint = smoothstep(0.965h, 1.0h, half(fract(float(vein.a) * 7.0 + dot(s.n, f.cameraUp.xyz) * 1.7 + f.camera.w * 0.05))) * k;
+        m.albedo = base * (0.85h + 0.5h * vein.a); m.emit = base * (0.08h + 0.26h * (1 - facing)) + half3(1.6h) * glint * resolvable(0.3, fp); break;
+    }
+    case sCloud: {
+        half a = triplanar(soft, s.p + f.camera.w * 0.02, w, 0.10, fp, 0).a; l = picture(pic, s, lPlaster, y.a.y); m.albedo = base * (0.94h + 0.14h * a); break;
+    }
+    case sIce: {                                                                // deep and still: milk frozen into the blue, and hairline cracks from bank to bank
+        l = picture(pic, s, lPlaster, y.a.y); float2 q = s.p.xz + s.p.y * float2(0.62, 0.78);
+        half milk = soft.sample(repeatSampler, q * float2(0.050, 0.034), level(max(log2(fp * 0.05 * 512) + bias, 0.0))).r - 0.5h, fine = soft.sample(repeatSampler, q * 0.21, level(max(log2(fp * 0.21 * 512) + bias, 0.0))).r - 0.5h;
+        float2 bent = q * 0.071 + (float2(fine, milk)) * 0.018; half2 sheet = cells.sample(repeatSampler, bent, level(max(log2(fp * 0.071 * 512) + bias, 0.0))).ra; half plate = sheet.y;
+        half crack = (1 - smoothstep(0.008h, 0.045h, sheet.x)) * resolvable(0.06, fp) * smoothstep(-0.02h, 0.16h, fine + milk * 0.5h);
+        m.albedo = mix(base * (0.92h + 0.06h * plate + 0.30h * fine), half3(0.62h, 0.78h, 0.84h), saturate(milk * 1.5h + 0.02h) * 0.55h + crack * 0.55h);
+        m.rough = y.a.z + crack * 0.3h + saturate(milk) * 0.5h; m.emit = base * (0.05h + 0.10h * (1 - facing)); break;
+    }
+    case sSnow: {                                                               // packed by the wind: long low ripples, a crust, and now and then a spark
+        l = picture(pic, s, lPlaster, y.a.y); half drift = soft.sample(repeatSampler, float2(s.p.x * 0.045 + s.p.z * 0.020, s.p.z * 0.16 - s.p.x * 0.05), level(max(log2(fp * 0.16 * 512) + bias, 0.0))).r - 0.5h;
+        half big = soft.sample(repeatSampler, s.p.xz * 0.019, level(1)).r - 0.5h, bead = cells.sample(repeatSampler, s.p.xz * 1.3, level(max(log2(fp * 1.3 * 512) - 1, 0.0))).a;
+        m.albedo = base * mix(half3(0.80h, 0.90h, 1.04h), half3(1.08h, 1.05h, 1.00h), saturate(0.5h + drift * 1.5h + big * 0.9h)) * (1 + drift * 0.30h);
+        m.emit = base * smoothstep(0.985h, 1.0h, half(fract(float(bead) * 11 + dot(s.n, f.cameraUp.xyz) * 2.3 + dot(f.cameraRight.xyz, float3(1.7, 0.6, 1.1))))) * resolvable(0.07, fp) * half(0.7 * f.ambientSky.w) * k; break;
+    }
+    case sPaving: {
+        half joint, how = bareRock.x; l = picture(pic, s, how > 0.5h && how < 1.5h ? lPlaster : lRock, how > 1.5h && how < 2.5h ? 1.1 : y.a.y); half mid = soft.sample(repeatSampler, s.p.xz * 0.11 + s.p.y * 0.17, level(max(log2(fp * 0.11 * 512) + bias, 0.0))).r - 0.5h;
+        m.albedo = paved(s.p, s.n, how, base, fp, m.rough, joint) * (1 + mid * 0.7h); l.open *= 1 - 0.5h * joint; m.porous = 1; break;
+    }
+    case sCobble: {                                                             // setts across a village lane, trodden earth over them at the verge (`bareRock.x` = how paved it is)
+        half macro = soft.sample(repeatSampler, s.at.xz * 0.021, level(1)).r - 0.5h, mid = soft.sample(repeatSampler, s.at.xz * 0.13, level(max(log2(fp * 0.13 * 512) + bias, 0.0))).r - 0.5h;
+        Spot q = s; q.p.x += floor(hash11(floor(s.p.z * y.a.y + 0.37) + 3) * 8) / (8 * y.a.y);              // every picture length starts on another stone, so that no crack comes back
+        l = picture(pic, s, lSoil, 1 / 1.7); Look sett = photograph(pic, q, pCobble, y.a.y); half verge = 1 - bareRock.x, crumble = soft.sample(repeatSampler, s.at.xz * 0.55, level(max(log2(fp * 0.55 * 512) + bias, 0.0))).r - 0.5h; half t = border(saturate(bareRock.x + (mid * 0.6h + crumble * 1.5h) * min(verge * bareRock.x * 4, 1.0h)), l.height, sett.height);
+        half3 stone = mix(base, half3(luma(base)), 0.90h) * half3(1.06h, 1.12h, 1.10h) * (1 + macro * 0.5h + mid * 0.6h + crumble * 0.35h);
+        blend(l, sett, t); m.albedo = mix(base * (1 + macro * 0.35h + mid * 0.45h), stone, t); m.rough = mix(0.80h, m.rough, t); m.wrap = mix(0.26h, m.wrap, t); m.porous = 1; break;
+    }
+    default: {
+        l = picture(pic, s, int(y.a.x), y.a.y * (body ? kind == sFabric ? 4.6 : kind == sLeather ? 2.8 : 1.0 : 1.0)); half broad = triplanar(soft, s.p, w, 0.6, fp, bias).r - 0.5h; m.albedo = base * (1 + broad * 0.28h * half(y.b.y));
+        if (kind == sGlow) m.emit = base * (0.30h + 0.5h * facing);
+    }
+    }
+    m.albedo *= mix(half3(1), l.tint, half(y.b.y) * k); m.open = mix(1.0h, l.open, half(y.d.z) * k); m.rough = clamp(m.rough + l.rough * k, 0.08h, 1.0h); m.slope = l.slope * float(strength * k);
+    return m;
+}
+
+/// Tilts a normal against a height gradient given in another space, through how both spaces change across the screen. Works for bent characters too.
+half3 bumped(float3 n, float3 slope, float3 worldX, float3 worldY, float3 localX, float3 localY) {
+    float3 a = cross(worldY, n), b = cross(n, worldX); float det = dot(worldX, a);
+    float3 g = (a * dot(slope, localX) + b * dot(slope, localY)) * (det < 0 ? -1.0 : 1.0);
+    float3 t = abs(det) * n - g; return half3(t * rsqrt(max(dot(t, t), 1e-20)));
+}
+
+#ifdef RAYS                                                // see Rays.msl
+#include <metal_raytracing>
+using namespace raytracing;
+typedef acceleration_structure<instancing> RayWorld;
+struct Rays {
+    float4 amount;           // reflections, sun shadows, ambient light, lamp shadows, each 0...1
+    float4 lamp, lampColor;  // the scene's most important lamp: place and reach; colour and size
+    float4 detail;           // tangent of the sun's radius, how far reflections see, the space a lamp's own housing takes, frame number
+    float4 reset;            // x = forget the past, y = ambient rays per pixel, z, w = where traced sun shadows begin to give way to the maps, and where they end
+};
+struct RayRecord { float4 tint; const device packed_float3* points; const device packed_uint3* corners; float number; uint flags; ulong spare; };        // tint: w = glow
+struct RayScene { RayWorld world [[buffer(9)]]; constant Rays& f [[buffer(10)]]; const device RayRecord* records [[buffer(11)]]; };
+struct RayPicture { texture2d<half> sun [[texture(13)]], lamp [[texture(14)]], lit [[texture(15)]]; };
+half4 rayMirror(float3 p, float3 n, half3 R, half rough, half even, half gloss, float dist, float2 px, half3 around, RayScene s, constant Frame& f, constant Light* lights, Volume volume, depth2d_array<float> shadowMap, texture2d<half> soft);
+half4 rayReflection(float3 p, float3 R, float noise, RayScene s, constant Frame& f, constant Light* lights, Volume volume, depth2d_array<float> shadowMap, texture2d<half> soft, texture2d<half> scene, texture2d<half> depth, RayPicture q);
+half3 rayLamp(float3 p, half3 n, half wrap, constant Rays& rays);
+half3 rayPicture(float2 at, texture2d<half> scene, RayPicture q, constant Rays& rays, constant Frame& f);
+#define RAY_SCENE , RayScene rays
+#define RAY_PICTURE , RayScene rays, RayPicture lit
+#else
+#define RAY_SCENE
+#define RAY_PICTURE
+#endif
+
+fragment MainOut meshFragment(MeshOut in [[stage_in]], bool front [[front_facing]], constant Frame& f [[buffer(1)]], constant Light* lights [[buffer(5)]], constant Style* styles [[buffer(6)]],
+                              texture2d<half> soft [[texture(0)]], texture2d<half> cells [[texture(1)]], depth2d_array<float> shadowMap [[texture(2)]], Pictures pic, Volume volume RAY_SCENE) {
+    float noise = fract(ign(floor(in.position.xy)) + f.skyHorizon.w);
+    if (kDithered) { half dots = half(noise); if (in.tint.a < dots * 0.98h + 0.01h || (in.dissolve > 0 ? dots >= in.dissolve : dots < -in.dissolve)) discard_fragment(); }
+    float3 lx = dfdx(in.local), ly = dfdy(in.local), wx = dfdx(in.world), wy = dfdy(in.world); float fp = max(length(lx), length(ly)) * 0.75 + 1e-5;
+    float3 toEye = f.camera.xyz - in.world; float dist = length(toEye); half3 V = half3(toEye / dist);
+    float3 N = normalize(float3(in.normal)); if (!front && in.surface != sFoliage) N = -N;
+    half facing = saturate(dot(half3(N), V)); float2 cells2 = fwidth(float2(in.color.rg));
+    Pane pane; bool glazed = in.surface == sPane; if (glazed) { pane = paneAt(float2(in.color.rg), float(in.color.b), float(in.blend.y), cells2, f.camera.w); in.color = half4(half3(0.050h, 0.062h, 0.085h) * mix(pane.wall * in.tint.rgb, half3(0.35h), pane.glass), 0); in.tint.rgb = 1; }
+    if (in.surface == sPaving) in.color.a = 0;
+    if (in.surface == sNeon) in.color.a *= stutter(in.blend.y, f.camera.w);
+    if (in.params.z < 0.5h) in.color.a *= lampsNow(f);
+    Spot s; s.p = in.local; s.dx = lx; s.dy = ly; s.n = normalize(float3(in.localNormal)); s.shrink = exp2(f.skyZenith.w); s.both = f.quality.z > 1.5; s.at = in.world;
+    Material m = surfaceDetail(in.surface, in.color.rgb * in.tint.rgb, in.params.w, in.params.z > 0.5h, in.blend.yz, s, facing, fp, half(N.y), styles, f, pic, soft, cells);
+    half3 n = bumped(N, m.slope, wx, wy, lx, ly);
+
+    if (glazed) { m.emit = pane.light * ((1.5h + 0.5h * facing) * lampsNow(f)); m.rough = mix(0.62h, 0.10h, pane.glass); n = normalize(mix(n, half3(N), pane.glass)); }
+    Around around = aroundAt(in.world, n, f, volume);
+    half damp = around.damp * m.porous * saturate(0.35h + 0.65h * n.y); m.albedo *= 1 - 0.30h * damp; m.rough = mix(m.rough, 0.26h, damp * 0.75h);
+    half3 L = half3(f.sunDir.xyz), sun = half3(f.sunColor.rgb), body = m.albedo * (1 - m.metal), f0 = mix(half3(0.04h), m.albedo, m.metal);
+    half nl = dot(n, L), nv = saturate(dot(n, V)), contact = in.blend.x;
+    float turn = noise * 6.2831853;
+#ifdef RAYS                                                // leaves, clouds and bodies keep the shadow maps, which know their exact shape
+    half traced = in.surface == sFoliage || in.surface == sCloud || in.params.z > 0.5h || f.sunDir.w <= 0 ? 0.0h : half(rays.f.amount.y * (1 - smoothstep(rays.f.reset.z, rays.f.reset.w, dist))); 
+    #define SUN_AT(p) (traced > 0.99h ? 1.0h : sunVisibility(p, N, turn, f, shadowMap, soft))
+#else
+    #define SUN_AT(p) sunVisibility(p, N, turn, f, shadowMap, soft)
+#endif
+    half edge = saturate((nl + m.wrap + m.through) * 4), blob = blobShade(in.world, half(N.y), f), sh = blob * (edge > 0 ? SUN_AT(in.world) * edge : 0.0h);     // sunlight fades out before it turns the corner
+    sh *= mix(1.0h, contact, saturate(in.params.z));                                                         // nor does the sun reach into a mouth
+    if (in.surface == sFoliage) sh = mix(sh, 1.0h, 0.18h);                                                  // light leaks through leaves
+    half open = sh;                                                                                         // how much sun gets here, before any traced shadow
+#ifdef RAYS
+    if (traced > 0) open = max(blob * edge * cloudShade(in.world, f, soft), 0.01h);
+#endif
+
+    // Painterly diffuse: soft wrap, a gentle step, a warm edge, deep indigo shade.
+    half wrapped = saturate((nl + m.wrap) / (1 + m.wrap)), toon = smoothstep(0.02h, 0.62h, wrapped), d = mix(wrapped * wrapped, toon, 0.55h), lit = d * sh, bright = d * open;
+    half3 ambient = around.light * (m.open * contact) * mix(in.surface == sSkin ? half3(1.10h, 0.92h, 0.86h) : half3(0.84h, 0.90h, 1.16h), half3(1), smoothstep(0.0h, 0.55h, lit));      // shade is indigo, but on skin it stays warm
+    half3 direct = sun * (bright * 1.12h * mix(1.0h, m.open, 0.5h));
+    direct += sun * half3(0.20h, 0.07h, 0.02h) * (open * d * (1 - d) * 1.4h);
+    direct += sun * m.scatter * (open * saturate(1 - abs(nl - 0.05h) * 1.7h) * 0.55h);                         // blood under skin, sap in leaves
+    direct += sun * mix(half3(1), m.scatter * 2.4h, 0.45h) * (m.through * open * (0.12h + 0.88h * pow(saturate(-dot(V, L)), 3.0h)) * saturate(0.55h - nl * 0.45h));
+    Lamps lamps = pointLights(in.world, n, m.wrap, f, lights);
+    half3 glint = lamps.light; half2 share = mirrorShare(m.rough, nv); half3 gloss = f0 * share.x + share.y, keep = 1 - gloss;
+#ifdef RAYS
+    half3 lamp = min(rayLamp(in.world, n, m.wrap, rays.f), lamps.light); lamps.light -= lamp; lamp *= body * keep;
+#endif
+    half3 fromSky = body * ambient * keep, fromSun = body * direct * keep, c = body * lamps.light * keep + m.emit;
+
+    // Gloss: the sun, the nearest lamps, and the world around.
+    half3 R = reflect(-V, n); half hidden = saturate(around.open * 0.85h + 0.15h) * m.open * contact, sunny = saturate(nl * 4) * open;
+    fromSun += sun * f0 * (highlight(n, V, L, m.rough, 0.04h) * 25 * sunny * saturate(nl));
+    half whole = 1;
+#ifdef RAYS
+    half4 seen = rayMirror(in.world, N, R, m.rough, glazed ? m.rough : m.even, max(gloss.r, max(gloss.g, gloss.b)), dist, floor(in.position.xy) + 0.5, around.light, rays, f, lights, volume, shadowMap, soft); whole -= seen.a;
+    half high = max(gloss.r, max(gloss.g, gloss.b)), metal = 1 - min(gloss.r, min(gloss.g, gloss.b)) / max(high, 0.01h); seen.rgb = mix(seen.rgb, luma(seen.rgb), metal * 0.8h);     // brass stays brass between blue snow and blue sky
+    c += gloss * seen.rgb * (seen.a * m.open * contact);
+#endif
+    fromSky += gloss * mirrored(R, m.rough, around.light, f) * (hidden * whole);
+    half reach = length(lamps.toward); if (reach > 0.01h) c += glint * f0 * (highlight(n, V, lamps.toward / reach, max(m.rough, 0.25h), 0.04h) * 14);
+    if (m.coat > 0) {
+        half fr = 0.04h + 0.96h * pow(1 - saturate(dot(half3(N), V)), 5.0h); half3 r = reflect(-V, half3(N));
+        fromSun += sun * (highlight(half3(N), V, L, 0.14h, 0.04h) * m.coat * open * saturate(nl * 3)); fromSky += mirrored(r, 0.1h, around.light, f) * (fr * m.coat * hidden);
+    }
+    half fres = pow(1 - nv, 4.0h), hero = 1 + in.params.z * 0.9h;                                            // characters read against the world
+    fromSky += (half3(f.ambientSky.rgb) * 0.55h * hidden) * (fres * m.rim * hero * saturate(0.35h + n.y * 0.65h));
+    fromSun += sun * bright * (0.22h * fres * m.rim * hero * saturate(0.35h + n.y * 0.65h));
+    fromSky += body * around.light * (m.sheen * pow(1 - nv, 2.5h) * 0.9h * hidden); fromSun += body * sun * (m.sheen * pow(1 - nv, 2.5h) * 0.8h * open * wrapped);
+    if (damp > 0.05h && in.surface == sGrass) {                                                             // dew
+        half bead = cells.sample(repeatSampler, s.p.xz * 1.9, level(max(log2(fp * 1.9 * 512) - 1, 0.0))).a;
+        fromSun += sun * (smoothstep(0.93h, 0.99h, half(fract(float(bead) * 9 + dot(float3(V), float3(1.3, 0.7, 1.9)) * 3))) * damp * resolvable(0.05, fp) * open * 1.6h);
+    }
+#ifdef RAYS
+    half3 waiting = fromSun * traced; if (traced > 0) fromSun *= (1 - traced) * sh / open;
+#endif
+    c += fromSky + fromSun;
+    // Emissive: painted glow, plus the instance's own (concentrated on lamp parts when the mesh has any).
+    half glowing = saturate(in.color.a) + (in.surface == sGlow ? 1.0h : 0.0h), glow = abs(in.params.y);
+    c += in.color.rgb * in.tint.rgb * in.color.a * (0.75h + 0.5h * facing);
+    if (in.surface == sNeon) c += half3(0.55h) * (in.color.a * facing * facing * facing);                     // the gas itself is almost white
+    c += in.tint.rgb * glow * (glowing > 0 ? 1.0h : (in.params.y < 0 ? 0.40h + 0.6h * fres : 0.06h + 0.35h * fres));
+    c = mix(c, half3(2.4h), in.params.x * 0.88h);
+    half4 fog = fogAt(in.world, f); fog.a *= 1 - 0.35h * saturate(in.color.a * 0.25h);                      // lamps burn through haze
+    half2 parts = half2(luma(fromSky), luma(fromSun)) * ((1 - fog.a) * (1 - in.params.x)); c = mix(c, fog.rgb, fog.a);
+    if (in.surface == sSkin) parts *= half2(0.80h, 0.45h);                                                  // light goes on under skin, so the thin shadows of single hairs stay faint on it instead of looking like dirt
+    MainOut o = packOut(c, motionOf(in.cur, in.prev), parts / max(luma(c), 1e-3h), in.cur.z);
+#ifdef RAYS
+    half through = (1 - fog.a) * (1 - in.params.x * 0.88h); o.sun = clamp(waiting * through, 0.0h, 32.0h); o.lamp = clamp(lamp * through, 0.0h, 32.0h);
+#endif
+    return o;
+}
+
+// MARK: - Water (drawn over the finished solid picture)
+
+struct WaterOut { half4 color [[color(0)]]; half2 motion [[color(1)]]; half reactive [[color(2)]]; };
+
+/// Follows a reflected ray across the picture. a = how sure the hit is.
+half4 traceReflection(float3 p, float3 r, float noise, constant Frame& f, texture2d<half> scene, texture2d<half> depth) {
+    int steps = int(f.quality.y); if (steps == 0) return 0;
+    float2 used = f.screen.xy * f.screen.zw; float t = 0.25, last = 0;
+    for (int i = 0; i < steps; i++) {
+        float grow = 60.0 * pow((i + 1 + noise) / (steps + 1), 2.6) + 0.12; last = t; t = grow;
+        float4 c = f.viewProj * float4(p + r * t, 1); if (c.w < 0.15) return 0;
+        float2 uv = (c.xy / c.w * float2(0.5, -0.5) + 0.5); if (any(uv < 0) || any(uv > 1)) return 0;
+        float gap = c.w - float(depth.sample(pointSampler, uv * used).r);
+        if (gap > 0) {
+            if (gap > max((t - last) * 1.6, 0.5)) continue;                                                // passed behind something thin
+            float a = last, b = t;
+            for (int k = 0; k < 4; k++) { float m = (a + b) * 0.5; float4 q = f.viewProj * float4(p + r * m, 1); float2 w = q.xy / q.w * float2(0.5, -0.5) + 0.5; if (q.w > float(depth.sample(pointSampler, w * used).r)) { b = m; uv = w; } else a = m; }
+            float2 e = min(uv, 1 - uv); return half4(scene.sample(clampSampler, uv * used, level(0)).rgb, half(smoothstep(0.0, 0.10, min(e.x, e.y))));
+        }
+    }
+    return 0;
+}
+
+#ifdef RAYS
+#define RAY_FILM , depth2d_array<float> shadowMap RAY_PICTURE
+#define MIRROR(p, r) rayReflection(p, r, noise, rays, f, lights, volume, shadowMap, soft, scene, depth, lit)
+#define FILM film(in, f, lights, soft, volume, scene, depth, shadowMap, rays, lit)
+#define BEHIND(at) rayPicture(at, scene, lit, rays.f, f)
+#else
+#define RAY_FILM
+#define MIRROR(p, r) traceReflection(p, r, noise, f, scene, depth)
+#define FILM film(in, f, lights, soft, volume, scene, depth)
+#define BEHIND(at) scene.sample(clampSampler, at, level(0)).rgb
+#endif
+
+/// Rain on the street: rings that open where drops fall. Returns the slope of the water.
+float2 raindrops(float2 p, float t) {
+    float2 slope = 0;
+    for (int k = 0; k < 2; k++) {
+        float2 q = p * (k ? 2.3 : 1.5) + k * 7.7, i = floor(q); float2 h = hash22(i, float2(191)); float age = fract(t * (0.75 + 0.5 * h.x) + h.y), life = floor(t * (0.75 + 0.5 * h.x) + h.y);
+        float2 d = q - i - 0.25 - 0.5 * hash22(i + life * 3.0, float2(191)); float r = length(d), w = (r - age * 0.42) * 26; slope += d / max(r, 0.02) * exp(-w * w * 0.35) * cos(w) * (1 - age) * smoothstep(0.5, 0.3, r);
+    }
+    return slope;
+}
+/// A skin of water on the paving: mirrors in the puddles, long broken streaks on the wet stone between them, nothing in the joints. Only the reflection is drawn; the stone shows through.
+WaterOut film(MeshOut in, constant Frame& f, constant Light* lights, texture2d<half> soft, Volume volume, texture2d<half> scene, texture2d<half> depth RAY_FILM) {
+    float t = f.camera.w; float3 p = in.world, toEye = f.camera.xyz - p; float dist = length(toEye); float3 V = toEye / dist; float fp = dist * f.cameraUp.w / max(0.2, V.y), lod = max(log2(fp * soft.get_width()) + f.skyZenith.w, 0.0);
+    half wide = soft.sample(repeatSampler, p.xz * 0.041 + 0.3, level(max(lod - 4.6, 0.0))).r, fine = soft.sample(repeatSampler, p.xz * 0.19, level(max(lod - 2.4, 0.0))).r;
+    half pool = smoothstep(0.50h, 0.60h, wide + (fine - 0.5h) * 0.30h + (in.color.r - 0.5h) * 0.5h);
+    float2 q = streets(p.xz) / float2(1.5, 0.75); q.x += 0.5 * fmod(abs(floor(q.y)), 2.0); float2 u = q - floor(q), e = min(u, 1 - u) * float2(1.5, 0.75);
+    half joint = half(smoothstep(0.05 + fp, 0.012, min(e.x, e.y))) * resolvable(0.14, fp) * (1 - pool);
+    float noise = fract(ign(floor(in.position.xy)) + f.skyHorizon.w); half tilt = half(hash22(floor(q), float2(113)).x) - 0.5h;
+    float2 rough = (float2(soft.sample(repeatSampler, p.xz * 0.83, level(max(lod - 0.3, 0.0))).yz) - 0.5) * 0.12, view = normalize(V.xz + 1e-4);
+    float2 slope = raindrops(p.xz, t) * (0.16 * float(pool) + 0.03) * float(resolvable(0.10, fp)) + rough * (1 - float(pool)) + view * float(tilt) * 0.02;
+    float3 n = normalize(float3(slope.x, 1, slope.y)), R = reflect(-V, n); R.y = abs(R.y) + 0.01; R = normalize(R);
+    Around around = aroundAt(p, half3(n), f, volume); half4 hit = dist < 70 ? MIRROR(p + float3(0, 0.02, 0), R) : half4(0);
+    half3 c = mix(skyGradient(R, f) * mix(0.35h, 0.9h, around.open) + around.light * 0.30h, min(hit.rgb, 6.0h), hit.a);
+    // Lamps the picture does not show: a streak towards each of them.
+    int count = int(f.sunColor.w); half3 streak = 0;
+    for (int i = 0; i < count; i++) {
+        float3 d = lights[i].positionRadius.xyz - p; float r2 = dot(d, d), reach = lights[i].positionRadius.w * 1.8; if (r2 > reach * reach || d.y < 0.05) continue;
+        float3 l = d * rsqrt(r2), h = normalize(l + V); float side = dot(h.xz, float2(-view.y, view.x)), along = dot(h.xz, view), k = mix(1500.0, 320.0, 1 - float(pool));
+        streak += half3(lights[i].color.rgb) * half(exp(-side * side * k - along * along * mix(1200.0, 26.0, 1 - float(pool)) ) * (1 - r2 / (reach * reach)) / (1 + r2 * 0.05));
+    }
+    half fres = 0.035h + 0.80h * half(pow(1 - saturate(dot(n, V)), 3.2)); c += streak * (1 - hit.a * 0.75h) * 1.2h;
+    half4 fog = fogAt(p, f); half a = saturate(fres * mix(0.72h, 1.25h, pool)) * (1 - 0.8h * joint) * (1 - fog.a) * smoothstep(0.0h, 0.3h, half(in.normal.y));
+    WaterOut o; o.color = half4(clamp(c, 0.0h, 16.0h), a); o.motion = motionOf(in.cur, in.prev); o.reactive = 0.12h; return o;
+}
+/// Advertising light in the air: thin, striped, and losing its hold now and then.
+WaterOut hologram(MeshOut in, constant Frame& f) {
+    float t = f.camera.w, y = in.world.y; half lines = 0.62h + 0.38h * half(smoothstep(-0.2, 0.6, sin(y * 34 - t * 7))), slip = half(step(0.985, hash11(floor(y * 3) + floor(t * 9)))), breath = 0.85h + 0.15h * half(sin(t * 1.7 + y * 0.4));
+    half4 fog = fogAt(in.world, f); half3 c = in.color.rgb * (2.3h * lines * breath + slip) * lampsNow(f); half near = half(smoothstep(1.5, 5.0, in.cur.z));
+    WaterOut o; o.color = half4(mix(c, fog.rgb, fog.a), 0.52h * lines * near * (1 - fog.a * 0.6h)); o.motion = motionOf(in.cur, in.prev); o.reactive = 0.5h; return o;
+}
+
+fragment WaterOut waterFragment(MeshOut in [[stage_in]], constant Frame& f [[buffer(1)]], constant Light* lights [[buffer(5)]],
+                                texture2d<half> soft [[texture(0)]], texture2d<half> cells [[texture(1)]], depth2d_array<float> shadowMap [[texture(2)]], Volume volume,
+                                texture2d<half> scene [[texture(8)]], texture2d<half> depth [[texture(9)]] RAY_PICTURE) {
+    if (in.surface == sWet) return FILM;
+    if (in.surface == sHolo) return hologram(in, f);
+    float t = f.camera.w; float3 p = in.world, toEye = f.camera.xyz - p; float dist = length(toEye); half3 V = half3(toEye / dist);
+    float3 N = normalize(float3(in.normal)); if (dot(N, float3(V)) < 0) N = -N;
+    half fall = smoothstep(0.75h, 0.45h, half(abs(N.y)));                     // waterfalls stream downwards
+    float2 flat = p.xz, sheet = float2(abs(N.x) > abs(N.z) ? p.z : p.x, p.y * 0.35 + t * 1.5);
+    float2 uv = fall > 0.5h ? sheet : flat; float fp = dist * f.cameraUp.w / max(0.25, float(abs(dot(half3(N), V))));
+    float lodBase = log2(fp * soft.get_width()) + f.skyZenith.w;
+    half4 a = soft.sample(repeatSampler, uv * 0.11 + float2(t * 0.012, t * 0.009), level(max(lodBase - 3.18, 0.0)));
+    half4 b = soft.sample(repeatSampler, uv * 0.27 - float2(t * 0.021, -t * 0.013), level(max(lodBase - 1.89, 0.0)));
+    half4 e = soft.sample(repeatSampler, uv * 0.71 + float2(-t * 0.031, t * 0.024), level(max(lodBase - 0.49, 0.0)));
+    float2 ripple = (float2(a.yz) - 0.5) * 0.34 + (float2(b.yz) - 0.5) * 0.24 + (float2(e.yz) - 0.5) * 0.12;
+    half3 n = half3(normalize(N + (fall > 0.5h ? float3(ripple.x, 0, ripple.x) : float3(ripple.x, 0, ripple.y)) * mix(0.35, 1.0, float(saturate(half(6 / dist) + 0.35h)))));
+
+    // The bed below: bent by the ripples, tinted by the way through the water.
+    float2 used = f.screen.xy * f.screen.zw, here = in.position.xy * f.screen.zw, perMetre = float2(0.5) / (dist * f.cameraUp.w) * f.screen.zw;
+    float slant = (dist / max(in.cur.z, 0.01)) * max(float(V.y), 0.12), straight = max((float(depth.sample(pointSampler, here).r) - in.cur.z) * slant, 0.0);
+    float2 bent = clamp(here + ripple * perMetre * min(straight, 1.2) * 1.5, 0.5 * f.screen.zw, used - 0.5 * f.screen.zw); float behind = float(depth.sample(pointSampler, bent).r);
+    if (behind < in.cur.z) { bent = here; behind = float(depth.sample(pointSampler, here).r); }
+    float gap = mix(max((behind - in.cur.z) * slant, 0.0), 4.0, float(fall)); half edge = half(saturate(1 - straight / 0.34)) * (1 - fall);
+    half3 base = in.color.rgb * in.tint.rgb, through = exp(-half3(min(gap, 12.0)) * (0.22h + (1 - saturate(base * 1.3h)) * 0.95h)) * (1 - 0.85h * fall);
+    half paint = smoothstep(0.42h, 0.80h, min(base.r, min(base.g, base.b)));                                     // near-white vertex paint = foam
+
+    float noise = fract(ign(floor(in.position.xy)) + f.skyHorizon.w); Around around = aroundAt(p, half3(N), f, volume);
+    half sh = sunVisibility(p, N, f.quality.x > 0 ? noise * 6.2831853 : -1, f, shadowMap, soft), nl = saturate(dot(n, half3(f.sunDir.xyz)) * 0.5h + 0.5h);
+    half3 light = half3(f.sunColor.rgb) * (nl * mix(0.35h, 1.0h, sh)) * 0.75h + around.light + pointLights(p, n, 0.6h, f, lights).light;
+    half swell = saturate((a.r - 0.5h) * 1.6h + 0.5h), shallow = half(exp(-gap * 1.15));
+    half3 body = mix(base * 0.42h, base * half3(0.85h, 1.10h, 1.05h), saturate(shallow * 0.9h + swell * 0.30h)) * light;
+    half3 c = BEHIND(bent) * through + body * (1 - through);
+    // Threads of sunlight on the bed.
+    half net = cells.sample(repeatSampler, uv * 0.055 + ripple * 0.10 + t * 0.003, level(max(lodBase - 4.18, 0.0))).r;
+    c += light * base * ((1 - smoothstep(0.02h, 0.12h, net)) * resolvable(0.35, fp) * (0.14h + 0.55h * shallow) * mix(0.4h, 1.0h, sh));
+
+    half fres = 0.03h + 0.85h * pow(1 - saturate(dot(n, V)), 4.0h); float3 R = reflect(-float3(V), float3(n)); R.y = abs(R.y);
+    half3 far = skyGradient(R, f) * mix(0.45h, 1.0h, around.open); half4 hit = fall < 0.5h ? MIRROR(p, normalize(R)) : half4(0);
+    c = mix(c, mix(far, hit.rgb, hit.a), fres * (1 - 0.7h * fall));
+    half band = half(sin(float(edge) * 9 - t * 1.6 + float(a.r) * 7)) * 0.5h + 0.5h;
+    half foam = max(smoothstep(0.70h, 0.98h, edge + (b.r - 0.5h) * 1.1h), smoothstep(0.62h, 0.80h, band * smoothstep(0.0h, 0.5h, edge) * (0.55h + b.r)) * 0.55h);
+    foam = saturate(max(foam, paint * smoothstep(0.35h, 0.65h, b.r + paint * 0.25h)) + fall * smoothstep(0.50h, 0.72h, b.r) * 0.75h) * (0.75h + 0.5h * e.a);
+    c = mix(c, half3(0.88h, 0.95h, 0.98h) * light * 0.62h, saturate(foam));
+    c += half3(f.sunColor.rgb) * (min(highlight(n, V, half3(f.sunDir.xyz), 0.13h, 0.04h), 5.0h) * sh * 0.8h * (1 - foam)) + base * in.color.a;
+    half4 fog = fogAt(p, f); c = mix(c, fog.rgb, fog.a);
+    WaterOut o; o.color = half4(clamp(c, 0.0h, 32.0h), half(saturate(straight / 0.05 + float(fall)))); o.motion = motionOf(in.cur, in.prev); o.reactive = 0.18h + 0.25h * saturate(foam); return o;
+}
+
+// MARK: - Grass (one instance per blade, lit per vertex)
+
+struct Blade { packed_float3 position; float height; uint color; float yaw, rank, spare; };
+struct GrassOut { float4 position [[position]]; float3 cur, prev; half3 color; half2 share; half2 blade; };
+
+float3 bladePoint(Blade b, float t, float side, float3 sideDir, float2 lean, float width, float time, float3 focus) {
+    float3 base = float3(b.position); float h = b.height;
+    float2 w = wind(base, time, 1).xz * 1.5 + 0.10 * sin(time * 2.3 + base.x * 0.7 + base.z * 0.5) * float2(0.8, 0.5);
+    float2 away = base.xz - focus.xz; float r = length(away), press = smoothstep(1.05, 0.15, r) * smoothstep(1.2, 0.3, abs(base.y - focus.y));
+    float2 bend = lean + w + away / max(r, 0.05) * press * 1.25; float l = length(bend); bend *= min(1.0, 0.92 / max(l, 1e-3));
+    float drop = 1 - 0.55 * dot(bend, bend) * t;                              // keeps blade length roughly constant
+    return base + float3(bend.x * t * t, t * drop, bend.y * t * t) * h + sideDir * (side * width);
+}
+vertex GrassOut grassVertex(uint vid [[vertex_id]], uint iid [[instance_id]], const device Blade* blades [[buffer(0)]], constant Frame& f [[buffer(1)]], const device uint* ids [[buffer(3)]],
+                            constant float4& lod [[buffer(4)]], constant Light* lights [[buffer(5)]],
+                            texture2d<half> soft [[texture(0)]], depth2d_array<float> shadowMap [[texture(2)]], Volume volume) {
+    Blade b = blades[ids[iid]]; float3 base = float3(b.position); float dist = distance(base, f.camera.xyz);
+    // One strip holds a small tuft: up to three blades joined by degenerate triangles.
+    uint rows = uint(lod.x), per = rows * 2 + 3, blade = vid / per, corner = clamp(int(vid % per) - 1, 0, int(rows) * 2);
+    float t = float(corner >> 1) / lod.x; bool tip = corner == rows * 2; float side = tip ? 0 : (corner & 1 ? 1 : -1);
+    if (blade > 0) {
+        float a = b.yaw * 5.3 + blade * 2.4, r = 0.07 + 0.09 * hash11(b.rank * 37 + blade);
+        b.position = packed_float3(base + float3(cos(a) * r, -0.03, sin(a) * r)); b.yaw += blade * 2.1; b.height *= 0.62 + 0.30 * hash11(b.rank * 53 + blade * 1.7);
+        base = float3(b.position);
+    }
+    // Each blade has its own farewell distance, so the field thins out without popping.
+    float limit = lod.y * (1 - 0.72 * b.rank); b.height *= smoothstep(limit, limit * 0.78, dist) * saturate((lod.z - b.rank) * 12);
+    if (blade == 2) b.height *= smoothstep(28.0, 21.0, dist);          // the third blade is gone before the tuft drops it
+    float2 dir(cos(b.yaw), sin(b.yaw)); float3 right = f.cameraRight.xyz;
+    float3 sideDir(dir.x, 0, dir.y); sideDir = normalize(mix(sideDir, right * (dot(sideDir, right) < 0 ? -1.0 : 1.0), 0.45));
+    float width = max(0.015 + 0.017 * hash11(b.yaw * 3.1), dist * f.cameraUp.w * 0.75) * (0.72 + 0.62 * t) * (1 - t * t * t * 0.9) * (1 + 0.9 * saturate(dist / lod.y));
+    float2 lean = float2(-dir.y, dir.x) * (0.12 + 0.38 * hash11(b.yaw * 7.7 + 1));
+    float3 p = bladePoint(b, t, side, sideDir, lean, width, f.camera.w, f.focus.xyz), q = bladePoint(b, t, side, sideDir, lean, width, f.cameraRight.w, f.prevFocus.xyz);
+    GrassOut o; o.position = f.viewProj * float4(p, 1); o.cur = (f.viewProjClean * float4(p, 1)).xyw; o.prev = (f.prevViewProj * float4(q, 1)).xyw;
+
+    half3 root = half3(unpack_unorm4x8_to_float(b.color).rgb); root *= root;
+    half macro = soft.sample(repeatSampler, base.xz * 0.021, level(1)).r - 0.5h, h = half(t), variety = half(hash11(b.rank * 91.7 + b.yaw));
+    half3 c = mix(root * half3(0.80h, 0.95h, 1.02h), root * half3(1.07h, 1.02h, 0.80h), saturate(0.5h + macro * 2.6h + (variety - 0.5h) * 0.35h));
+    c *= mix(0.70h, 1.30h, h) * (0.90h + 0.20h * variety); c = mix(c, c * half3(1.12h, 1.06h, 0.80h), h * h * 0.6h);
+    half3 L = half3(f.sunDir.xyz), V = half3(normalize(f.camera.xyz - p));
+    half3 n = normalize(half3(-dir.y * 0.35, 1, dir.x * 0.35)); half sh = sunVisibility(base + float3(0, b.height * 0.5, 0), float3(0, 1, 0), -1, f, shadowMap, soft) * blobShade(base, 1, f);
+    half d = saturate((dot(n, L) + 0.38h) / 1.38h), through = pow(saturate(-dot(V, L)), 3.0h) * h, shine = pow(saturate(dot(normalize(L + V), n)), 18.0h) * h;
+    Around around = aroundAt(base, half3(0, 1, 0), f, volume);
+    half3 sun = c * half3(f.sunColor.rgb) * (sh * (mix(d * d, smoothstep(0.02h, 0.62h, d), 0.6h) + through * 0.75h)) + half3(f.sunColor.rgb) * (shine * sh * (0.05h + 0.10h * around.damp));
+    half3 sky = c * around.light * mix(0.62h, 1.08h, h) * mix(half3(0.88h, 0.94h, 1.16h), half3(1), sh);
+    half3 all = sun + sky + c * pointLights(p, n, 0.5h, f, lights).light; half4 fog = fogAt(p, f);
+    o.color = mix(all, fog.rgb, fog.a); o.share = half2(luma(sky), luma(sun)) * (1 - fog.a) / max(luma(o.color), 1e-3h);
+    o.blade = half2(half(side), half(saturate(1.25 - dist * f.cameraUp.w * 55)) * (1 - 0.5h * h)); return o;
+}
+/// Close by, a blade shows its fold: one half turned from the light, a pale rib down the middle.
+fragment MainOut grassFragment(GrassOut in [[stage_in]]) {
+    half x = in.blade.x, fold = mix(0.80h, 1.09h, smoothstep(-0.10h, 0.10h, x)) + 0.22h * (1 - smoothstep(0.03h, 0.16h, abs(x)));
+    return packOut(in.color * mix(1.0h, fold, in.blade.y), motionOf(in.cur, in.prev), in.share, in.cur.z);
+}
+
+// MARK: - Particles
+
+struct Particle { float4 positionSize, color, velocityStretch, shape; };
+struct ParticleOut { float4 position [[position]]; float3 cur, prev; float2 uv; half4 color; half3 shape [[flat]]; float size [[flat]]; };
+
+vertex ParticleOut particleVertex(uint vid [[vertex_id]], uint iid [[instance_id]], const device Particle* particles [[buffer(0)]], constant Frame& f [[buffer(1)]]) {
+    Particle p = particles[iid]; float2 c(vid & 1 ? 1 : -1, vid >> 1 ? 1 : -1); float r = p.positionSize.w;
+    float3 x = f.cameraRight.xyz, y = f.cameraUp.xyz, center = p.positionSize.xyz, vel = p.velocityStretch.xyz; float a = p.shape.y, along = 1;
+    float2 vv(dot(vel, x), dot(vel, y)); float speed = length(vv);
+    if (p.velocityStretch.w > 0 && speed > 0.05) { a = atan2(-vv.x, vv.y); along = 1 + min(speed * p.velocityStretch.w * 0.35, 7.0); }
+    float2 q = c * float2(1, along) * r; q = float2(q.x * cos(a) - q.y * sin(a), q.x * sin(a) + q.y * cos(a));
+    float3 w = center + x * q.x + y * q.y;
+    ParticleOut o; o.position = f.viewProj * float4(w, 1); o.cur = (f.viewProjClean * float4(w, 1)).xyw; o.prev = (f.prevViewProj * float4(w - vel * f.focus.w, 1)).xyw;
+    o.uv = c; o.shape = half3(half(p.shape.x), half(p.shape.z), half(p.shape.w)); o.size = r; o.color = half4(p.color);
+    // Solid scraps (leaves, petals, smoke, drops) take the scene's light level; sparks and motes shine on their own.
+    uint kind = uint(p.shape.x + 0.5);
+    if (kind == 2 || kind == 3 || kind == 6 || kind == 7) {
+        float3 scene = (f.sunColor.rgb * 0.55 + f.ambientSky.rgb) / 2.3; o.color.rgb *= half3(mix(scene, float3(1), 0.35 + 0.65 * p.shape.z));
+    }
+    half4 fog = fogAt(center, f); o.color.rgb = mix(o.color.rgb, fog.rgb * (1 - o.shape.y), fog.a * (1 - 0.5h * o.shape.y));
+    o.color.a *= half(smoothstep(0.25, 0.9, o.cur.z));                        // never fill the screen right at the lens
+    return o;
+}
+
+/// Coverage in x, extra brightness in y.
+half2 particleShape(uint kind, half2 p, half seed, texture2d<half> soft) {
+    half r = length(p), edge = max(fwidth(r) * 1.2h, 0.02h);
+    switch (kind) {
+    case 1: { half2 q = abs(p); half s = saturate(1 - q.x * 3.2h) * saturate(1 - q.y); return half2(s * s * 1.6h, pow(saturate(1 - r * 1.8h), 3.0h) * 2); }                     // spark
+    case 2: { half w = 0.52h * (1 - p.y * p.y) * (1 + 0.25h * p.y), d = abs(p.x) - w; half vein = smoothstep(0.02h, 0.07h, abs(p.x)) * 0.35h; return half2(smoothstep(edge, -edge, d), vein - 0.25h + 0.25h * p.x); }  // leaf
+    case 3: { half w = 0.62h * sqrt(saturate(1 - p.y * p.y)) * (0.75h + 0.35h * p.y), notch = smoothstep(0.16h, 0.0h, abs(p.x)) * 0.22h; half d = max(abs(p.x) - w, p.y - (0.98h - notch)); return half2(smoothstep(edge, -edge, d), 0.30h * p.y - 0.05h); }  // petal
+    case 4: { half a = atan2(p.y, p.x), k = cos(a * 5 - M_PI_2_H * 5) * 0.5h + 0.5h, d = r - mix(0.40h, 0.95h, k * k * 0.75h + 0.25h * k); return half2(smoothstep(edge, -edge, d), saturate(0.6h - r) * 1.6h); }  // star
+    case 5: { half d = (r - 0.82h) / 0.14h; return half2(exp(-d * d) * step(r, 1.0h) + 0.10h * smoothstep(1.0h, 0.75h, r) * r, 0.2h); }                                             // ring
+    case 6: { half n = soft.sample(repeatSampler, float2(p) * 0.09 + float(seed) * 7.3, level(1)).a, body = smoothstep(1.0h, 0.35h, r + (0.68h - n) * 1.1h); return half2(body, (n - 0.6h) * 0.7h + (p.y - p.x) * 0.12h); }  // smoke
+    case 7: { half2 q = half2(p.x, p.y + 0.18h); half w = 0.58h * saturate(1 - max(q.y, 0.0h) * 1.05h), d = q.y > 0 ? abs(q.x) - w * (1 - 0.25h * q.y) : length(q) - 0.58h; return half2(smoothstep(edge, -edge, d) * 0.9h, smoothstep(0.24h, 0.06h, length(q - half2(-0.18h, 0.04h))) * 1.2h); }  // droplet
+    default: { half s = saturate(1 - r * r); return half2(s * s, s * s * s * 0.35h); }                                                                                               // soft
+    }
+}
+struct ParticleTarget { half4 color [[color(0)]]; half4 motion [[color(1)]]; half reactive [[color(2)]]; };
+fragment ParticleTarget particleFragment(ParticleOut in [[stage_in]], texture2d<half> soft [[texture(0)]], texture2d<half> depth [[texture(9)]]) {
+    uint kind = uint(in.shape.x + 0.5h); half2 s = particleShape(kind, half2(in.uv), in.shape.z, soft);
+    half a = saturate(s.x * in.color.a);
+    a *= half(saturate((float(depth.read(uint2(in.position.xy)).r) - in.cur.z) / clamp(in.size * 0.6, 0.02, 0.6)));
+    half3 c = in.color.rgb * max(1 + s.y, 0.0h); ParticleTarget o;
+    o.color = half4(min(c * a, 32.0h), a * (1 - in.shape.y));                  // premultiplied: additive just drops its alpha
+    o.motion = half4(motionOf(in.cur, in.prev), 0, a > 0.5h && in.shape.y < 0.5h ? 1 : 0);
+    o.reactive = saturate(a * mix(0.75h, min(luma(c), 1.0h), in.shape.y));
+    return o;
+}
+
+// The farthest point of every cell of a coarse grid over the picture (OcclusionCuller.swift). Depth is reversed: 0 is the sky.
+kernel void farthestDepth(depth2d<float> depth [[texture(0)]], device float* out [[buffer(0)]], constant uint4& size [[buffer(1)]], uint2 cell [[thread_position_in_grid]]) {
+    uint2 a = cell * size.xy / size.zw, b = min((cell + 1) * size.xy / size.zw + 1, size.xy);
+    float d = 1;
+    for (uint y = a.y; y < b.y && d > 0; y++) for (uint x = a.x; x < b.x; x++) d = min(d, depth.read(uint2(x, y)));
+    out[cell.y * size.z + cell.x] = d;
+}

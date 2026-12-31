@@ -1,0 +1,15 @@
+# The eight pictures of the store page, in its order: a name, then key=value words. Seconds, metres and radians.
+#   do=      nothing: stand or walk; ride, fight, guardian, boss, scene (the opening), wardrobe
+#   at= cp=  the place, or a checkpoint; yaw= where Daka looks; region= how far the journey has come (0 Tumblewick ... 3 the peaks); hour= the light the player chose
+#   view=    turn and tilt of the camera from behind Daka, cam= the same in the world: turned by a thumb on the glass, through the game's own camera; style=close is its near setting
+#   secs= time= phase= nth=   when the picture is taken: seconds into the view, into a boss's act, share of a blow, which blow, after= seconds more
+#   move= where the thumb pushes (from= seconds on), road= start= hop=   a road of the level, the share of it, when to jump; foe= who= the opponent
+#   guide=off hides the guide card, as the setting does. hud=off leaves out the interface. The lists of places: build/pictures/pictures places
+1-lantern-key   do=scene cp=0 secs=10
+2-light-trails  do=fight foe=33 nth=3 phase=0.6 hour=19.3 style=close view=2.0,0.08 guide=off
+3-bike-leap     do=ride road=0 start=0.4 hop=1.7 secs=2.1 style=close view=-1.0,0.0 guide=off
+4-neverdusk     region=1 at=2,6.1,-256 yaw=-2.6 move=0.25,-0.4 from=0.5 secs=1.5 style=close cam=0.3,0.0 guide=off
+5-wind-skiff    do=ride region=2 road=18 start=0.1 secs=1.72 style=close view=-2.3,0.02 guide=off
+6-observatory   region=3 at=0,46.1,-778 yaw=-2.8 hour=13 secs=1.2 style=close cam=0.8,-0.05 guide=off
+7-snuffer       do=boss phase=2 act=exposed time=0.6 guide=off
+8-wardrobe      do=wardrobe part=0 item=4 hat=flowerCrown dye=dusk scarf=dots turn=0.4

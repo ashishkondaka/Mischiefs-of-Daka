@@ -1,0 +1,361 @@
+// Tumblewick screen effects: occlusion, light shafts, fallback scaling, lens, bloom, exposure and the final grade.
+// Also the light volume, which is baked once while loading. Joined behind Shaders.msl (see ShaderSource).
+
+// MARK: - Occlusion: crevice shade and contact shadows, at half size
+
+constant float kNear = 0.1, kFar = 1500;
+float metres(float d) { return kNear * kFar / (d * (kFar - kNear) + kNear); }
+/// Camera space: x right, y up, z towards the viewer. `px` counts from the top left of the picture.
+float3 cameraPoint(float2 px, float z, constant Frame& f) { return float3((px - f.screen.xy * 0.5) * float2(1, -1) * (f.cameraUp.w * z), -z); }
+float3 toCamera(float3 d, constant Frame& f) { float3 r = f.cameraRight.xyz, u = f.cameraUp.xyz; return float3(dot(d, r), dot(d, u), dot(d, cross(r, u))); }
+/// For -1...1, within 0.02 of the real thing.
+float quickAcos(float x) { float a = abs(x), r = (1.5707963 - 0.156583 * a) * sqrt(1 - a); return x >= 0 ? r : 3.1415927 - r; }
+
+struct OcclusionParams { float slices, steps, contactSteps, radius; };
+
+/// r = open to the sky 0...1, g = reached by the sun 0...1, b = distance.
+fragment half4 occlusionFragment(ScreenOut in [[stage_in]], constant Frame& f [[buffer(1)]], constant OcclusionParams& u [[buffer(0)]], depth2d<float> depth [[texture(0)]]) {
+    int2 p = int2(in.position.xy) * 2, last = int2(f.screen.xy) - 1; p = min(p, last);
+    #define DEPTH(q) metres(depth.read(uint2(clamp(q, int2(0), last))))
+    float raw = depth.read(uint2(p)); if (raw <= 0) return half4(1, 1, 2000, 0);
+    float z = metres(raw); float2 px = float2(p) + 0.5; float3 P = cameraPoint(px, z, f), V = normalize(-P);
+    // The normal comes from whichever neighbours lie on the same surface.
+    float l = DEPTH(p - int2(1, 0)), r = DEPTH(p + int2(1, 0)), t = DEPTH(p - int2(0, 1)), b = DEPTH(p + int2(0, 1));
+    float3 dx = abs(l - z) < abs(r - z) ? P - cameraPoint(px - float2(1, 0), l, f) : cameraPoint(px + float2(1, 0), r, f) - P;
+    float3 dy = abs(t - z) < abs(b - z) ? cameraPoint(px - float2(0, 1), t, f) - P : P - cameraPoint(px + float2(0, 1), b, f);
+    float3 N = normalize(cross(dx, dy)); P += V * (0.004 * z);
+    float noise = fract(ign(floor(in.position.xy)) + f.skyHorizon.w), noise2 = fract(noise * 7.37 + 0.31), reach = min(u.radius / (z * f.cameraUp.w), f.screen.y * 0.14), open = 0;
+    int slices = int(u.slices), steps = int(u.steps);
+    if (reach > 2) {
+        for (int s = 0; s < slices; s++) {
+            float phi = (s + noise) * 3.1415927 / slices; float2 way(cos(phi), sin(phi)); float3 D(way, 0), axis = normalize(cross(D, V)), flat = N - axis * dot(N, axis), side = D - V * dot(D, V);
+            float len = length(flat), cosine = saturate(dot(flat, V) / max(len, 1e-4)), n = sign(dot(side, flat)) * quickAcos(cosine); float2 low = float2(cos(n + 1.5707963), cos(n - 1.5707963)), horizon = low;
+            for (int k = 0; k < steps; k++) {
+                float d = (k + noise2) / steps; float2 o = way * float2(1, -1) * max(d * d * reach, k + 1.2);
+                for (int h = 0; h < 2; h++) {
+                    int2 q = int2(px + (h ? o : -o)); if (any(q < 0) || any(q > last)) continue;
+                    float3 v = cameraPoint(float2(q) + 0.5, metres(depth.read(uint2(q))), f) - P; float m = length(v), w = saturate(1.6 - 1.6 * m / u.radius);
+                    horizon[h] = max(horizon[h], mix(low[h], dot(v, V) / m, w));
+                }
+            }
+            float a = n + max(-quickAcos(horizon.x) - n, -1.5707963), c = n + min(quickAcos(horizon.y) - n, 1.5707963);
+            open += len * 0.25 * ((cosine + 2 * a * sin(n) - cos(2 * a - n)) + (cosine + 2 * c * sin(n) - cos(2 * c - n)));
+        }
+        open = mix(saturate(open / slices), 1.0, smoothstep(5.0, 2.0, reach));
+    } else open = 1;
+
+    // A short walk towards the sun finds the small shadows a shadow map is too coarse for.
+    float lit = 1; int walk = int(u.contactSteps);
+    if (walk > 0 && f.sunDir.w > 0) {
+        float3 L = toCamera(f.sunDir.xyz, f);
+        if (dot(N, L) > 0.02) {
+            float far = min(0.30 + z * 0.012, 0.8); float3 from = P + N * (0.006 + z * 0.0012);
+            for (int k = 0; k < walk; k++) {
+                float s = (k + noise) / walk; float3 q = from + L * (far * s * s + 0.004); if (q.z > -0.1) break;
+                float2 at = float2(q.x, -q.y) / (-q.z * f.cameraUp.w) + f.screen.xy * 0.5; if (any(at < 0) || any(at >= f.screen.xy)) break;
+                float gap = -q.z - metres(depth.read(uint2(at)));
+                if (gap > 0.004 + z * 0.0010 && gap < 0.10 + far * 0.35) { lit = smoothstep(0.45, 1.0, s); break; }
+            }
+            lit = mix(lit, 1.0, smoothstep(22.0, 34.0, z));
+        }
+    }
+    return half4(half(open), half(lit), half(min(z, 2000.0)), 0);
+}
+/// Averages the noise away without crossing edges.
+fragment half4 occlusionBlur(ScreenOut in [[stage_in]], constant Frame& f [[buffer(1)]], texture2d<half> src [[texture(0)]]) {
+    int2 p = int2(in.position.xy), last = (int2(f.screen.xy) + 1) / 2 - 1; half4 m = src.read(uint2(min(p, last))); half2 sum = m.rg; half total = 1;
+    if (m.b > 1500) return m;
+    for (int y = -2; y <= 1; y++) for (int x = -2; x <= 1; x++) {
+        if (x == 0 && y == 0) continue;
+        half4 s = src.read(uint2(clamp(p + int2(x, y), int2(0), last))); half w = saturate(1 - abs(s.b - m.b) / (0.035h * m.b + 0.02h)); sum += s.rg * w; total += w;
+    }
+    return half4(sum / total, m.b, 0);
+}
+
+// MARK: - Light in the air, at quarter size
+
+/// Sunlight caught by the haze wherever nothing shades it, plus a halo round every lamp.
+fragment half4 hazeFragment(ScreenOut in [[stage_in]], constant Frame& f [[buffer(1)]], constant Light* lights [[buffer(5)]], constant float4& u [[buffer(0)]],
+                            texture2d<half> soft [[texture(0)]], depth2d_array<float> shadowMap [[texture(2)]], depth2d<float> depth [[texture(3)]]) {
+    uint2 p = min(uint2(in.position.xy) * 4 + 2, uint2(f.screen.xy) - 1); float z = metres(depth.read(p)); float2 ndc = (float2(p) + 0.5) / f.screen.xy * float2(2, -2) + float2(-1, 1);
+    float4 q = f.invViewProj * float4(ndc, 0.5, 1); float3 eye = f.camera.xyz, way = q.xyz / q.w - eye, d = normalize(way); float end = z / max(dot(d, cross(f.cameraUp.xyz, f.cameraRight.xyz)), 0.1);
+    float noise = fract(ign(floor(in.position.xy)) + f.skyHorizon.w), s = dot(d, f.sunDir.xyz); int steps = int(u.x); half3 sum = 0;
+    if (steps > 0) {
+        float far = min(end, 64.0), step = far / steps, thick = 0.0035 + f.fogColor.w * 1.1; half got = 0;
+        for (int i = 0; i < steps; i++) {
+            float3 at = eye + d * ((i + noise) * step), s0 = (f.shadow0 * float4(at, 1)).xyz; float e = max(abs(s0.x - 0.5), abs(s0.y - 0.5)); half lit = 1;
+            if (f.sunDir.w > 0) {
+                if (e < 0.49) lit = half(shadowMap.sample_compare(shadowSampler, s0.xy, 0, s0.z - 0.0002, level(0)));
+                else { float3 s1 = (f.shadow1 * float4(at, 1)).xyz; float g = max(abs(s1.x - 0.5), abs(s1.y - 0.5)); if (g < 0.49) lit = half(shadowMap.sample_compare(shadowSampler, s1.xy, 1, s1.z - 0.0006, level(0))); }
+            }
+            half wisps = 0.45h + 1.1h * soft.sample(repeatSampler, at.xz * 0.018 + float2(at.y * 0.02, at.y * 0.013) + f.camera.w * 0.004, level(1)).r;
+            got += lit * cloudShade(at, f, soft) * wisps * half(exp(-max(at.y - f.prevFocus.w - 3, 0.0) * 0.045) * exp(-(i + 0.5) * step * thick));
+        }
+        // Haze throws light mostly forward, so beams glow when looking towards the sun.
+        float g = 0.62, phase = 0.22 + 0.62 * (1 - g * g) / pow(1 + g * g - 2 * g * s, 1.5) * 0.25;
+        sum += half3(f.sunColor.rgb) * (got * half(step * thick * phase * u.y * 0.55));
+    }
+    int count = int(f.sunColor.w);
+    for (int i = 0; i < count; i++) {
+        float3 c = lights[i].positionRadius.xyz - eye; float r = lights[i].positionRadius.w * 0.7, b = dot(c, d), h2 = max(dot(c, c) - b * b, 0.0); if (h2 > r * r) continue;
+        float half0 = sqrt(r * r - h2), t0 = max(b - half0, 0.0), t1 = min(b + half0, end); if (t1 <= t0) continue;
+        float h = sqrt(h2 + 0.09), edge = 1 - h2 / (r * r);
+        sum += half3(lights[i].color.rgb) * half((atan((t1 - b) / h) - atan((t0 - b) / h)) / h * edge * edge * 0.010 * u.z);
+    }
+    return half4(min(sum, 16.0h), 1);
+}
+
+// MARK: - Putting the solid picture together (first step of the see-through pass)
+
+#ifdef RAYS
+half3 rayAmbientAt(uint2 p, half z, texture2d<half> ambient, texture2d<half> distance, constant Frame& f);
+#define RAY_FINISH , RayPicture lit, texture2d<half> ambient [[texture(16)]], constant Rays& rays [[buffer(10)]]
+#else
+#define RAY_FINISH
+#endif
+fragment half4 finishFragment(ScreenOut in [[stage_in]], constant Frame& f [[buffer(1)]], constant float4& u [[buffer(0)]], texture2d<half> scene [[texture(8)]], texture2d<half> depth [[texture(9)]],
+                              texture2d<half> share [[texture(10)]], texture2d<half> occlusion [[texture(11)]] RAY_FINISH) {
+    uint2 p = uint2(in.position.xy); half4 c = scene.read(p); half z = depth.read(p).r;
+    if (z > 1500) return half4(c.rgb, 1);
+    half3 sun = 0, lamp = 0;
+#ifdef RAYS                                                // the sun and the lamp, now that their shadows are known
+    half2 seen = lit.lit.read(p).rg; sun = lit.sun.read(p).rgb * seen.x; if (rays.amount.w > 0) lamp = lit.lamp.read(p).rgb * seen.y;
+#endif
+    if (u.x <= 0) return half4(c.rgb * (1 - 0.20h * share.read(p).r) + sun + lamp, 1);     // switched off to save time: the usual amount of shade everywhere, so the light level stays
+    int2 base = int2(p) / 2, last = (int2(f.screen.xy) + 1) / 2 - 1, odd = int2(p & 1); half2 sum = 0; half total = 1e-4h;
+    for (int i = 0; i < 4; i++) {
+        int2 o(i & 1, i >> 1); half4 s = occlusion.read(uint2(min(base + o * odd, last)));
+        half w = 1 / (0.01h + abs(s.b - z) / (0.02h * z + 0.01h)); sum += s.rg * w; total += w;
+    }
+    sum /= total; half2 part = share.read(p).rg; half open = mix(1.0h, sum.r, half(u.x)), reached = mix(1.0h, sum.g, half(u.y));
+    // Shade is never quite grey: light that bounces about in a crevice picks up colour, so it goes through a warm-cool curve.
+    half3 sky = 0.22h + 0.78h * pow(open, half3(1.12h, 1.02h, 0.90h)); half near = reached * mix(1.0h, open, 0.25h);
+#ifdef RAYS                                                // the sky's share, as rays found it; the picture still knows about grass and small creases, and the darker of the two counts
+    if (rays.amount.z > 0) { half k = half(rays.amount.z); half3 found = rayAmbientAt(p, z, ambient, depth, f); sky = mix(sky, min(found, sky * max(found, 1.0h)), k); near = mix(near, reached, k); }
+#endif
+    return half4(max(c.rgb * (1 - part.x * (1 - sky) - part.y * (1 - near)), 0.0h) + sun * near + lamp, 1);
+}
+/// Lays the light in the air over everything, blended by distance so beams stop at edges.
+fragment half4 hazeOver(ScreenOut in [[stage_in]], constant Frame& f [[buffer(1)]], texture2d<half> depth [[texture(9)]], texture2d<half> haze [[texture(12)]]) {
+    uint2 p = uint2(in.position.xy); half z = depth.read(p).r; float2 at = (in.position.xy - 2.5) * 0.25; int2 base = int2(floor(at)), last = (int2(f.screen.xy) + 3) / 4 - 1; half2 w = half2(at - float2(base));
+    half3 sum = 0; half total = 1e-4h;
+    for (int i = 0; i < 4; i++) {
+        int2 o(i & 1, i >> 1), q = clamp(base + o, int2(0), last); half far = depth.read(min(uint2(q) * 4 + 2, uint2(f.screen.xy) - 1)).r;
+        half k = (o.x ? w.x : 1 - w.x) * (o.y ? w.y : 1 - w.y) / (0.05h + abs(far - z) / (0.1h * z + 0.1h)); sum += haze.read(uint2(q)).rgb * k; total += k;
+    }
+    return half4(sum / total, 0);
+}
+
+// MARK: - Fallback anti-aliasing and scaling (only when MetalFX temporal is unavailable)
+
+half3 squash(half3 c) { return c / (1 + max(c.r, max(c.g, c.b))); }
+half3 unsquash(half3 c) { return c / max(1 - max(c.r, max(c.g, c.b)), 0.02h); }
+
+fragment half4 fxaaFragment(ScreenOut in [[stage_in]], texture2d<half> src [[texture(0)]], constant float4& u [[buffer(0)]]) {
+    float2 px = u.xy, uv = in.uv * u.zw, limit = u.zw - px * 0.5;
+    #define TAP(o) squash(src.sample(clampSampler, min(uv + (o) * px, limit)).rgb)
+    half3 m = TAP(float2(0)); half lm = luma(m), nw = luma(TAP(float2(-1, -1))), ne = luma(TAP(float2(1, -1))), sw = luma(TAP(float2(-1, 1))), se = luma(TAP(float2(1, 1)));
+    half lo = min(lm, min(min(nw, ne), min(sw, se))), hi = max(lm, max(max(nw, ne), max(sw, se)));
+    if (hi - lo < max(0.02h, hi * 0.09h)) return half4(unsquash(m), 1);
+    float2 dir(-((nw + ne) - (sw + se)), (nw + sw) - (ne + se));
+    float reduce = max(float(nw + ne + sw + se) * 0.03125, 1.0 / 128);
+    dir = clamp(dir / (min(abs(dir.x), abs(dir.y)) + reduce), -8.0, 8.0);
+    half3 a = 0.5h * (TAP(dir * -0.16667) + TAP(dir * 0.16667)), b = a * 0.5h + 0.25h * (TAP(dir * -0.5) + TAP(dir * 0.5));
+    half lb = luma(b);
+    return half4(unsquash(lb < lo || lb > hi ? a : b), 1);
+}
+/// Catmull-Rom in five bilinear taps, anti-ringing.
+fragment half4 upscaleFragment(ScreenOut in [[stage_in]], texture2d<half> src [[texture(0)]], constant float4& u [[buffer(0)]]) {
+    float2 size = 1 / u.xy, pos = in.uv * u.zw * size, c = floor(pos - 0.5) + 0.5, f = pos - c;
+    float2 w0 = f * (-0.5 + f * (1 - 0.5 * f)), w1 = 1 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f), w12 = w1 + w2;
+    float2 lim = u.zw - u.xy * 0.5, t0 = max((c - 1) * u.xy, u.xy * 0.5), t3 = min((c + 2) * u.xy, lim), t12 = min((c + w2 / w12) * u.xy, lim);
+    half3 mid = squash(src.sample(clampSampler, t12).rgb);
+    half3 a = squash(src.sample(clampSampler, float2(t12.x, t0.y)).rgb), b = squash(src.sample(clampSampler, float2(t0.x, t12.y)).rgb);
+    half3 d = squash(src.sample(clampSampler, float2(t3.x, t12.y)).rgb), e = squash(src.sample(clampSampler, float2(t12.x, t3.y)).rgb);
+    float wa = w12.x * w0.y, wb = w0.x * w12.y, wm = w12.x * w12.y, wd = w3.x * w12.y, we = w12.x * w3.y;
+    half3 r = (a * half(wa) + b * half(wb) + mid * half(wm) + d * half(wd) + e * half(we)) / half(wa + wb + wm + wd + we);
+    half3 lo = min(mid, min(min(a, b), min(d, e))), hi = max(mid, max(max(a, b), max(d, e)));
+    return half4(unsquash(clamp(r, lo, hi)), 1);
+}
+
+// MARK: - Bloom and god rays
+
+fragment half4 bloomStart(ScreenOut in [[stage_in]], texture2d<half> src [[texture(0)]], constant float4& u [[buffer(0)]]) {
+    half4 sum = 0;                                                            // quarter size: 4 bilinear taps, brightness-weighted against fireflies
+    for (int i = 0; i < 4; i++) {
+        half3 c = src.sample(clampSampler, in.uv + (float2(i & 1, i >> 1) * 2 - 1) * u.xy).rgb * half(u.z); half l = max(c.r, max(c.g, c.b));
+        half knee = saturate((l - 0.9h) / 1.2h); c *= max(l - 1.5h, knee * knee * 0.6h) / max(l, 1e-3h) + 0.030h; half w = 1 / (1 + luma(c)); sum += half4(c * w, w);
+    }
+    return half4(sum.rgb / sum.a, 1);
+}
+/// Thirteen taps in overlapping boxes: small lamps keep their glow steady while they move.
+fragment half4 bloomDown(ScreenOut in [[stage_in]], texture2d<half> src [[texture(0)]]) {
+    float2 p = 1 / float2(src.get_width(), src.get_height()); half3 c = src.sample(clampSampler, in.uv).rgb * 4;
+    for (int i = 0; i < 4; i++) {
+        float2 o = float2(i & 1, i >> 1) * 2 - 1, k = i < 2 ? float2(o.x, 0) : float2(0, i == 2 ? 1 : -1);
+        c += src.sample(clampSampler, in.uv + o * p).rgb * 4 + src.sample(clampSampler, in.uv + o * p * 2).rgb + src.sample(clampSampler, in.uv + k * p * 2).rgb * 2;
+    }
+    return half4(c / 32, 1);
+}
+fragment half4 bloomUp(ScreenOut in [[stage_in]], texture2d<half> src [[texture(0)]], constant float& weight [[buffer(0)]]) {
+    float2 p = 1 / float2(src.get_width(), src.get_height()); half3 c = 0;
+    for (int i = 0; i < 4; i++) {
+        float2 o = (float2(i & 1, i >> 1) * 2 - 1); c += src.sample(clampSampler, in.uv + o * p * 0.5).rgb * 2;
+        c += src.sample(clampSampler, in.uv + float2(i < 2 ? o.x : 0, i < 2 ? 0 : (i == 2 ? 1 : -1)) * p).rgb;
+    }
+    return half4(c / 12 * (0.85h * half(weight)), 1);
+}
+struct RayParams { float4 sunUV; float4 content; };                           // sun uv, unused, aspect; content scale
+fragment half4 raysFragment(ScreenOut in [[stage_in]], depth2d<float> depth [[texture(0)]], constant RayParams& u [[buffer(0)]]) {
+    float2 delta = (u.sunUV.xy - in.uv) * 0.92 / 20, uv = in.uv + delta * ign(in.position.xy); float sum = 0, w = 1, total = 0;
+    for (int i = 0; i < 20; i++, uv += delta, w *= 0.965) { sum += w * float(depth.sample(pointSampler, saturate(uv) * u.content.xy) <= 0); total += w; }
+    float d = length((in.uv - u.sunUV.xy) * float2(u.sunUV.w, 1)), open = float(depth.sample(pointSampler, in.uv * u.content.xy) <= 0);
+    return half4(half(sum / total * exp(-d * 1.5) * mix(1.0, 0.22, open)), 0, 0, 1);     // beams show against things, not against open sky
+}
+
+// MARK: - Exposure
+
+struct ExposureParams { float expected, rate, strength, reset; };
+
+/// Measures the picture on a coarse grid, middle first, and eases the exposure towards it. Only ever a gentle correction.
+kernel void meterExposure(texture2d<half> scene [[texture(0)]], device float2& state [[buffer(0)]], constant ExposureParams& u [[buffer(1)]], threadgroup float2* row [[threadgroup(0)]],
+                          uint2 id [[thread_position_in_threadgroup]], uint index [[thread_index_in_threadgroup]]) {
+    float2 uv = (float2(id) * 2 + 1) / 32, c = uv * 2 - 1; float2 sum = 0;    // 16 x 16 threads, 4 taps each
+    for (int i = 0; i < 4; i++) { float w = exp(-1.6 * dot(c, c)); sum += float2(log2(max(float(luma(scene.sample(clampSampler, uv + (float2(i & 1, i >> 1) - 0.5) / 32).rgb)), 0.004)) * w, w); }
+    row[index] = sum; threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (index != 0) return;
+    float2 all = 0; for (int i = 0; i < 256; i++) all += row[i];
+    float bright = exp2(all.x / all.y), goal = clamp(pow(u.expected / max(bright, 0.001), u.strength), 0.84, 1.22);
+    state = float2(u.reset > 0 || !(state.x > 0) ? goal : mix(state.x, goal, u.rate), bright);
+}
+
+// MARK: - Lens: depth of field and motion blur, for cutscenes and slow motion
+
+struct LensParams { float4 focus; float4 content; float4 blur; };             // focus distance, strength, largest blur (share of the height), aspect; content scale, 1 / output size; blur length, -, -, -
+
+/// How blurred something at a distance is: negative in front of the focus, 1 = the largest blur.
+float circle(float z, constant LensParams& u) { float c = (z - u.focus.x) / z, dead = 0.05; return clamp(sign(c) * max(abs(c) - dead, 0.0) * u.focus.y, -1.0, 1.0); }
+
+fragment half4 lensPrepare(ScreenOut in [[stage_in]], texture2d<half> scene [[texture(0)]], texture2d<half> depth [[texture(1)]], constant LensParams& u [[buffer(0)]]) {
+    half4 sum = 0; float near = 1;
+    for (int i = 0; i < 4; i++) {
+        float2 o = (float2(i & 1, i >> 1) * 2 - 1); half3 c = scene.sample(clampSampler, in.uv + o * u.content.zw * 0.5).rgb; half w = 1 / (1 + luma(c)); sum += half4(c * w, w);
+        near = min(near, circle(float(depth.sample(pointSampler, (in.uv + o * u.content.zw) * u.content.xy).r), u));
+    }
+    return half4(sum.rgb / sum.a, half(near));
+}
+/// Forty points of a disc. Anything may blur over what is behind it, nothing blurs over what is sharp in front.
+fragment half4 lensGather(ScreenOut in [[stage_in]], texture2d<half> src [[texture(0)]], constant LensParams& u [[buffer(0)]]) {
+    half4 m = src.sample(clampSampler, in.uv); float turn = ign(in.position.xy) * 6.2831853; half own = abs(m.a); half3 sum = m.rgb * 0.02h; half total = 0.02h, front = 0;
+    for (int i = 0; i < 40; i++) {
+        float2 o = spiral(i, 40, turn); half r = half(length(o)); half4 s = src.sample(clampSampler, in.uv + o * float2(1 / u.focus.w, 1) * u.focus.z);
+        half size = s.a > m.a ? min(abs(s.a), own) : abs(s.a), w = smoothstep(-0.08h, 0.08h, size - r) / (0.05h + size * size) * (1 + 0.6h * min(luma(s.rgb), 4.0h));
+        sum += s.rgb * w; total += w; if (s.a < 0) front += smoothstep(-0.1h, 0.1h, -s.a - r);
+    }
+    return half4(sum / total, max(smoothstep(0.04h, 0.22h, own), saturate(front / 40 * 3.0h)));
+}
+/// The strongest movement nearby, so blur reaches past the edge of whatever moves.
+fragment half4 motionSpread(ScreenOut in [[stage_in]], texture2d<half> motion [[texture(0)]], constant LensParams& u [[buffer(0)]]) {
+    half2 best = 0; half most = 0; float2 step = 1 / float2(motion.get_width(), motion.get_height()) * 5;
+    for (int y = -4; y <= 4; y++) for (int x = -4; x <= 4; x++) { half2 v = motion.sample(pointSampler, in.uv * u.content.xy + float2(x, y) * step).rg; half l = dot(v, v); if (l > most) { most = l; best = v; } }
+    return half4(best, 0, 1);
+}
+fragment half4 motionBlur(ScreenOut in [[stage_in]], texture2d<half> scene [[texture(0)]], texture2d<half> motion [[texture(1)]], texture2d<half> spread [[texture(2)]], constant LensParams& u [[buffer(0)]]) {
+    float2 v = float2(spread.sample(clampSampler, in.uv).rg) * u.blur.x; float l = length(v); half3 here = scene.sample(clampSampler, in.uv).rgb;
+    if (l < length(u.content.zw)) return half4(here, 1);
+    v *= min(1.0, 0.045 / l); l = min(l, 0.045); float own = length(float2(motion.sample(pointSampler, in.uv * u.content.xy).rg)) * u.blur.x, noise = ign(in.position.xy); half3 sum = here; half total = 1;
+    for (int i = 0; i < 12; i++) {
+        float t = (i + noise) / 12 - 0.5; float2 uv = in.uv + v * t; if (any(uv < 0) || any(uv > 1)) continue;
+        float theirs = length(float2(motion.sample(pointSampler, uv * u.content.xy).rg)) * u.blur.x; half w = half(saturate(max(own, theirs) / l * 1.5 - abs(t)));
+        sum += scene.sample(clampSampler, uv).rgb * w; total += w;
+    }
+    return half4(sum / total, 1);
+}
+
+// MARK: - Final grade
+
+struct PostParams {
+    float4 a, sun, b;                                                         // exposure, bloom, rays, sharpen; sun rgb + aspect; dither phase, 1 / size, vivid
+    float4 lens;                                                              // letterbox, desaturation, depth of field on, vignette
+    float4 shadows, highlights;                                               // rgb tints, saturation; rgb, contrast
+};
+half3 filmic(half3 x) {                                                       // soft toe, long shoulder, white near 6
+    x = max(x, 0.0h) * 0.57h; return saturate((x * (2.15h * x + 0.06h)) / (x * (2.05h * x + 0.72h) + 0.14h));
+}
+fragment half4 compositeFragment(ScreenOut in [[stage_in]], texture2d<half> scene [[texture(0)]], texture2d<half> bloom [[texture(1)]], texture2d<half> rays [[texture(2)]], texture2d<half> blurred [[texture(3)]],
+                                 constant PostParams& u [[buffer(0)]], constant float2& meter [[buffer(1)]]) {
+    if (abs(in.uv.y - 0.5) > 0.5 - 0.115 * u.lens.x) return half4(0, 0, 0, 1);
+    uint2 p = uint2(in.position.xy), hi = uint2(scene.get_width() - 1, scene.get_height() - 1); p = min(p, hi); half3 col = scene.read(p).rgb;
+    if (u.a.w > 0) {
+        half3 m = squash(col), a = squash(scene.read(uint2(p.x, p.y - min(p.y, 1u))).rgb), b = squash(scene.read(uint2(p.x - min(p.x, 1u), p.y)).rgb);
+        half3 c = squash(scene.read(uint2(min(p.x + 1, hi.x), p.y)).rgb), d = squash(scene.read(uint2(p.x, min(p.y + 1, hi.y))).rgb);
+        // Contrast-adaptive sharpening: strong where neighbours agree, gentle on hard edges, never beyond the local range.
+        half3 lo = min(m, min(min(a, b), min(c, d))), top = max(m, max(max(a, b), max(c, d)));
+        half3 amount = sqrt(saturate(min(lo, 1 - top) / max(top, 1e-3h))) * half(-0.19 * u.a.w);
+        col = unsquash(clamp((m + (a + b + c + d) * amount) / (1 + 4 * amount), lo * 0.9h, min(top * 1.08h, 0.97h)));
+    }
+    if (u.lens.z > 0) { half4 s = blurred.sample(clampSampler, in.uv); col = mix(col, s.rgb, s.a); }
+    float2 px = u.b.yz * 3;
+    half ray = u.a.z <= 0 ? 0 : (rays.sample(clampSampler, in.uv + px * float2(1, 1)).r + rays.sample(clampSampler, in.uv + px * float2(-1, 1)).r + rays.sample(clampSampler, in.uv + px * float2(1, -1)).r + rays.sample(clampSampler, in.uv - px).r) * 0.25h;
+    half exposure = half(u.a.x * (meter.x > 0 ? meter.x : 1.0));
+    col = col * exposure + bloom.sample(clampSampler, in.uv).rgb * half(u.a.y) + half3(u.sun.rgb) * (ray * half(u.a.z));
+    float2 v = (in.uv - 0.5) * float2(mix(1.0, u.sun.w, 0.35), 1); col *= half(1 - u.lens.w * smoothstep(0.30, 1.05, length(v) * 1.25));
+    // Tone-map per channel, then lean back towards the original hue so glowing blues and ambers do not bleach to white.
+    half peak = max(col.r, max(col.g, max(col.b, 1e-4h))), floorC = min(col.r, min(col.g, col.b));
+    col = mix(col, half3(luma(col)), 0.14h * smoothstep(0.70h, 1.0h, 1 - floorC / peak));                    // tame neon
+    col = mix(filmic(col), col / peak * filmic(half3(peak)).r, 0.42h);
+    half l = luma(col);
+    if (u.b.w > 0.5) {
+        // Vivid theme: perceptual S-curve about mid grey (hue kept by scaling luma), then richer colour.
+        half s = sqrt(l), curved = s < 0.46h ? 0.46h * pow(s / 0.46h, 1.42h) : 1 - 0.54h * pow((1 - s) / 0.54h, 1.10h);
+        col *= (curved * curved) / max(l, 1e-4h); l = curved * curved;
+        // Calm: sunlit greens and yellows shout the loudest, so they give way first and lean towards moss. Lamps and flames keep their colour.
+        half top = max(col.r, max(col.g, 1e-4h)), leaf = saturate((min(col.g, top) - col.b) / top) * smoothstep(0.62h, 0.95h, col.g / top);
+        col = max(mix(half3(l), col, 1.0h - 0.20h * leaf), 0.0h) * mix(half3(1), half3(0.90h, 0.90h, 0.98h), leaf);
+        col *= half3(0.965h, 0.975h, 1.0h);
+    } else col = max(mix(half3(l), col, 1.06h), 0.0h);
+    col += (half3(-0.010h, 0.000h, 0.022h) * (1 - l) * (1 - l) + half3(0.018h, 0.006h, -0.014h) * l) * smoothstep(0.0h, 0.15h, l);      // cool shadows, warm lights
+    // The region's own grade.
+    half grey = sqrt(max(luma(max(col, 0.0h)), 0.0h)); col *= mix(half3(u.shadows.rgb), half3(u.highlights.rgb), smoothstep(0.12h, 0.80h, grey));
+    if (u.highlights.w != 1) { half g = max(luma(col), 1e-4h); col *= pow(g / 0.18h, half(u.highlights.w) - 1); }
+    col = max(mix(half3(luma(col)), col, half(u.shadows.w * (1 - u.lens.y))), 0.0h);
+    col = saturate(col);
+    if (kEncodeSRGB) col = select(1.055h * pow(max(col, 1e-5h), 1 / 2.4h) - 0.055h, col * 12.92h, col <= 0.0031308h);
+    half noise = half(ign(in.position.xy + u.b.x)) - 0.5h;
+    return half4(saturate(col + noise * (kEncodeSRGB ? 1.0h : clamp(l * 2.2h, 0.08h, 2.0h)) / 255), 1);
+}
+/// Copies a finished picture to the screen.
+fragment half4 copyFragment(ScreenOut in [[stage_in]], texture2d<half> src [[texture(0)]]) { return src.read(uint2(in.position.xy)); }
+
+// MARK: - Light volume (baked once while loading)
+
+struct BakeRegion { float4 lo, hi, sun; };                                    // bounds, sun direction; lo.w = how damp the region is
+struct BakeParams { float4 corner, cell; uint4 counts; };                     // corner of the solid grid; its cell size; regions, lamps
+float3 sunAt(float3 p, constant BakeRegion* r, uint n, thread float& damp) {
+    float best = 1e9; float3 sun(0, 1, 0); damp = 0;
+    for (uint i = 0; i < n; i++) { float d = length((clamp(p, r[i].lo.xyz, r[i].hi.xyz) - p).xz); if (d < best) { best = d; sun = r[i].sun.xyz; damp = r[i].lo.w; } }
+    return sun;
+}
+/// How much of the sun reaches every solid cell.
+kernel void lightSolids(texture3d<float> solid [[texture(0)]], texture3d<float, access::write> lit [[texture(1)]], constant BakeParams& u [[buffer(0)]], constant BakeRegion* regions [[buffer(1)]], uint3 id [[thread_position_in_grid]]) {
+    float4 c = solid.read(id); float3 size(solid.get_width(), solid.get_height(), solid.get_depth()); if (c.a <= 0) { lit.write(float4(0), id); return; }
+    float damp; float3 at = float3(id) + 0.5, sun = sunAt(u.corner.xyz + at * u.cell.xyz, regions, u.counts.x, damp) / u.cell.xyz; sun /= max(abs(sun.x), max(abs(sun.y), abs(sun.z))); float open = 1;
+    for (int i = 1; i < 26 && open > 0.02; i++) { float3 q = at + sun * (i * (1 + 0.03 * i) + 0.6); if (any(q < 0) || any(q >= size)) break; open *= 1 - solid.read(uint3(q)).a * 0.8; }
+    lit.write(float4(c.rgb * c.rgb * open, c.a), id);
+}
+kernel void bakeVolume(texture3d<float> lit [[texture(0)]], texture3d<float> wet [[texture(1)]], texture3d<float, access::write> bounce [[texture(2)]], texture3d<float, access::write> sky [[texture(3)]], texture3d<float, access::write> glow [[texture(4)]],
+                       constant BakeParams& u [[buffer(0)]], constant BakeRegion* regions [[buffer(1)]], constant Light* lamps [[buffer(2)]], uint3 id [[thread_position_in_grid]]) {
+    float3 size(lit.get_width(), lit.get_height(), lit.get_depth()), uvw = (float3(id) + 0.5) / float3(bounce.get_width(), bounce.get_height(), bounce.get_depth()), at = uvw * size, open = 0, back = 0; float misses = 0; const int rays = 40;
+    for (int r = 0; r < rays; r++) {
+        float y = 1 - (r + 0.5) * 2 / rays, a = r * 2.3999632, s = sqrt(1 - y * y); float3 d(cos(a) * s, y, sin(a) * s), g = d / u.cell.xyz * u.cell.x; float left = 1, t = 0.9; float3 got = 0;
+        for (int k = 0; k < 15 && left > 0.05; k++) {
+            float3 q = (at + g * t) / size; if (any(q < 0) || any(q > 1)) break;
+            float4 v = lit.sample(clampSampler, q, level(0)); float stop = saturate(v.a * 1.6) * left; got += v.rgb / max(v.a, 0.05) * stop; left -= stop; t += 0.8 + 0.12 * t;
+        }
+        open += d * left; misses += left; back += got;
+    }
+    float damp; float3 world = u.corner.xyz + at * u.cell.xyz; sunAt(world, regions, u.counts.x, damp); float3 shine = 0;
+    for (uint i = 0; i < u.counts.y; i++) { float3 d = lamps[i].positionRadius.xyz - world; float r = lamps[i].positionRadius.w * 1.3, x = dot(d, d) / (r * r); if (x < 1) shine += lamps[i].color.rgb * ((1 - x) * (1 - x) * 0.16 / (1 + dot(d, d) * 0.12)); }
+    bounce.write(float4(saturate(back / rays), saturate(damp + wet.sample(clampSampler, uvw, level(0)).r)), id);
+    sky.write(float4(saturate(open / rays * 0.5 + 0.5), misses / rays), id); glow.write(float4(shine, 0), id);
+}

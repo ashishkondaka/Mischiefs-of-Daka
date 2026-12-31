@@ -1,0 +1,115 @@
+name: Tumblewick
+options:
+  bundleIdPrefix: com.tumblewick
+  deploymentTarget: { iOS: "17.0", macOS: "14.0" }
+  createIntermediateGroups: true
+  generateEmptyDirectories: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+    SWIFT_APPROACHABLE_CONCURRENCY: YES
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: ""
+    # The world is grown by code at launch, which is painfully slow without the optimiser, so Debug uses it too.
+    SWIFT_OPTIMIZATION_LEVEL: "-O"
+    SWIFT_COMPILATION_MODE: wholemodule
+    GCC_OPTIMIZATION_LEVEL: s
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    ENABLE_PREVIEWS: NO
+    GCC_TREAT_WARNINGS_AS_ERRORS: YES
+    SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
+  configs:
+    Debug:
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG
+    Release:
+      DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+      DEAD_CODE_STRIPPING: YES
+      STRIP_INSTALLED_PRODUCT: YES
+      VALIDATE_PRODUCT: YES
+
+targetTemplates:
+  Game:
+    type: application
+    sources:
+      - path: Engine
+        excludes: ["Shaders/**", "**/*.md", "**/* [0-9].*"]    # stray "Name 2.swift" duplicates
+      - path: Engine/Shaders/Materials.msl   # plain text, joined and compiled on the device at launch
+        buildPhase: resources
+      - path: Engine/Shaders/Shaders.msl
+        buildPhase: resources
+      - path: Engine/Shaders/Screen.msl
+        buildPhase: resources
+      - path: Engine/Shaders/Rays.msl
+        buildPhase: resources
+      - path: Media                          # photographed materials, recorded sounds and moves, made by Tools/textures.py, Tools/sounds.py and Tools/moves.py
+        buildPhase: resources
+        excludes: ["**/* [0-9].*"]
+      - path: App
+        excludes: ["*.plist", "*.xcassets", "**/*.md", "**/* [0-9].*"]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tumblewick.lanternisles
+        PRODUCT_NAME: Tumblewick
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: "MoD"
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.adventure-games
+
+targets:
+  Tumblewick:
+    templates: [Game]
+    platform: iOS
+    sources: [App/Assets.xcassets]
+    settings:
+      base:
+        TARGETED_DEVICE_FAMILY: "1"
+        INFOPLIST_FILE: App/Info-iOS.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        INFOPLIST_KEY_UIStatusBarHidden: YES
+        INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
+        INFOPLIST_KEY_UIUserInterfaceStyle: Dark
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight UIInterfaceOrientationPortrait"
+  TumblewickMac:
+    templates: [Game]
+    platform: macOS
+    settings:
+      base:
+        INFOPLIST_FILE: App/Info-macOS.plist
+        INFOPLIST_KEY_NSPrincipalClass: NSApplication
+        ENABLE_HARDENED_RUNTIME: YES
+  TumblewickTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests
+        excludes: ["**/* [0-9].*"]
+      - path: Engine
+        excludes: ["Shaders/**", "**/*.md", "**/* [0-9].*"]
+      - path: App                             # all of it but the entry point, so that the screens and the session can be tested
+        excludes: ["*.plist", "*.xcassets", "*.xcprivacy", "**/*.md", "TumblewickApp.swift", "Rehearsal.swift", "**/* [0-9].*"]
+      - path: Media                          # photographed materials, recorded sounds and moves, made by Tools/textures.py, Tools/sounds.py and Tools/moves.py
+        buildPhase: resources
+        excludes: ["**/* [0-9].*"]
+      - path: Tools/Harness/Bot.swift
+      - path: Tools/Harness/FightPilot.swift
+      - path: Tools/Harness/FeelCheck.swift
+      - path: Tools/Harness/HeroActs.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tumblewick.tests
+        GENERATE_INFOPLIST_FILE: YES
+
+schemes:
+  Tumblewick:
+    build: { targets: { Tumblewick: all } }
+    run: { config: Debug }
+    archive: { config: Release }
+  TumblewickMac:
+    build: { targets: { TumblewickMac: all, TumblewickTests: [test] } }
+    run: { config: Debug }
+    test: { config: Debug, targets: [TumblewickTests] }
+  TumblewickTests:
+    build: { targets: { TumblewickTests: [test] } }
+    test: { config: Debug, targets: [TumblewickTests] }

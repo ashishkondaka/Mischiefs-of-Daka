@@ -1,0 +1,227 @@
+// Ray tracing: reflections, sun and lamp shadows, bounced light. Compiled only into the second library that RayPipelines.swift makes
+// with RAYS defined; without it this file is empty and Shaders.msl and Screen.msl are what they were. Declarations stand in Shaders.msl.
+#ifdef RAYS
+
+/// What a ray needs to know about the triangle it met, baked while the structures are built (see RayStructures.swift).
+struct RayPrimitive { uint a, b, c, d; };                // colour, glow, -, normal + surface + mix; windows: three corners' uv, normal + surface + kind
+constant uint kRayStill = 1, kRayMoving = 2, kRayBody = 4;
+
+half3 unfold(uint bits) { float2 e = float2(bits & 255, bits >> 8 & 255) / 127.5 - 1; float3 n(e, 1 - abs(e.x) - abs(e.y)); float t = max(-n.z, 0.0); n.xy += select(float2(t), float2(-t), n.xy >= 0); return half3(normalize(n)); }
+/// Even, never repeating numbers per pixel and frame.
+float2 rayNoise(float2 px, constant Rays& rays) { float2 g(0.7548777, 0.5698403); return fract(float2(ign(px), ign(px + float2(47, 17))) + g * rays.detail.w); }
+float3x3 rayBasis(float3 n) { float s = n.z >= 0 ? 1 : -1, a = -1 / (s + n.z), b = n.x * n.y * a; return float3x3(float3(1 + s * n.x * n.x * a, s * b, -s * n.x), float3(b, s + n.y * n.y * a, -n.y), n); }
+
+/// Is anything in the way? Returns how far away, or -1.
+/// Simple shapes stick out a few centimetres from the ones on screen, so a ray may start just inside one: a back face this near is that, not an obstacle.
+constant float kRaySkin = 0.9;
+float rayBlocked(float3 from, float3 way, float near, float far, uint mask, RayWorld world) {
+    intersector<triangle_data, instancing> i; i.assume_geometry_type(geometry_type::triangle); i.force_opacity(forced_opacity::opaque); i.accept_any_intersection(true); i.set_triangle_front_facing_winding(winding::clockwise);
+    ray r(from, way, near, far); auto hit = i.intersect(r, world, mask);
+    if (hit.type != intersection_type::none && hit.distance < kRaySkin && !hit.triangle_front_facing) { r.min_distance = hit.distance + 0.01; hit = i.intersect(r, world, mask); }
+    return hit.type == intersection_type::none ? -1 : hit.distance;
+}
+
+/// What a ray met: how far away, which triangle of what, and how that stands in the world.
+struct RayHit { float far; uint thing, triangle; float2 bary; float4x3 stand; const device RayPrimitive* about; };
+RayHit rayFind(float3 from, float3 way, float near, float reach, RayScene s) {
+    intersector<triangle_data, instancing, world_space_data> i; i.assume_geometry_type(geometry_type::triangle); i.force_opacity(forced_opacity::opaque); i.set_triangle_front_facing_winding(winding::clockwise);
+    ray r(from, way, near, reach); auto hit = i.intersect(r, s.world, kRayStill | kRayMoving | kRayBody);
+    if (hit.type != intersection_type::none && hit.distance < kRaySkin && !hit.triangle_front_facing) { r.min_distance = hit.distance + 0.01; hit = i.intersect(r, s.world, kRayStill | kRayMoving | kRayBody); }
+    RayHit h; h.far = -1; if (hit.type == intersection_type::none) return h;
+    h.far = hit.distance; h.thing = hit.instance_id; h.triangle = hit.primitive_id; h.bary = hit.triangle_barycentric_coord; h.stand = hit.object_to_world_transform; h.about = (const device RayPrimitive*)hit.primitive_data; return h;
+}
+/// The light it sends back: lit by sun, sky and lamps, and its own glow.
+half3 rayLight(RayHit hit, float3 from, float3 way, RayScene s, constant Frame& f, constant Light* lights, Volume volume, depth2d_array<float> shadowMap, texture2d<half> soft) {
+    float far = hit.far; RayRecord record = s.records[hit.thing]; RayPrimitive t = *hit.about;
+    uint kind = t.d >> 16 & 255; float3 p = from + way * far, n; half3 tint = half3(record.tint.rgb), base, glow = 0; float2 bary = hit.bary;
+    if (record.flags & kRayBody) {                                                                      // bent bodies: the triangle as it stands now
+        const device packed_uint3& c = record.corners[hit.triangle]; float3 a(record.points[c.x]); n = normalize(cross(float3(record.points[c.y]) - a, float3(record.points[c.z]) - a) + float3(0, 1e-9, 0));
+    } else { float4x3 m = hit.stand; float3x3 cof(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1])); n = normalize(cof * float3(unfold(t.d)) + float3(0, 1e-9, 0)); }
+    if (dot(n, way) > 0) n = -n;
+    if (kind == sPane) {
+        float2 a = float2(as_type<half2>(t.a)), b = float2(as_type<half2>(t.b)), c = float2(as_type<half2>(t.c)); uint code = t.d >> 24; float style = float(code >> 6) + float(code & 63) / 64;
+        float2 uv = a * (1 - bary.x - bary.y) + b * bary.x + c * bary.y; Pane o = paneAt(uv, style, fract(record.number + in01(half(style))), float2(0.01 + far * 0.004), f.camera.w);
+        base = half3(0.050h, 0.062h, 0.085h) * mix(o.wall * tint, half3(0.35h), o.glass); glow = o.light * (1.9h * lampsNow(f));
+    } else {
+        float3 c = float3(t.a & 511, t.a >> 9 & 511, t.a >> 18 & 511) * exp2(float(t.a >> 27) - 24); half own = as_type<half2>(t.b).x; base = half3(c) * tint; bool sign = kind == sNeon;
+        if (sign) own *= stutter(half(record.number), f.camera.w);
+        glow = base * own + (sign ? half3(0.35h) * own : 0.0h) + (kind == sGlow ? base * 0.7h : 0.0h) + tint * half(record.tint.w) * (own > 0 || kind == sGlow ? 1.0h : 0.10h);
+        if (kind == sMetal) base = mix(base, luma(base), 0.2h) * 0.7h;
+        base = kind == sNeon ? base * 0.2h : base;
+    }
+    half3 N = half3(n); Around around = aroundAt(p, N, f, volume); half nl = saturate((dot(N, half3(f.sunDir.xyz)) + 0.2h) / 1.2h);
+    half3 light = around.light + pointLights(p, N, 0.3h, f, lights).light; if (nl > 0) light += half3(f.sunColor.rgb) * (nl * sunVisibility(p, n, -1, f, shadowMap, soft));
+    half3 c = base * light + glow; half fog = half(1 - exp(-max(far - 6, 0.0) * f.fogColor.w * 0.6));
+    return min(mix(c, half3(f.fogColor.rgb), fog), 24.0h);
+}
+/// Both at once: a = 0 when there is nothing.
+half4 raySee(float3 from, float3 way, float near, float reach, RayScene s, constant Frame& f, constant Light* lights, Volume volume, depth2d_array<float> shadowMap, texture2d<half> soft, thread float& far) {
+    RayHit h = rayFind(from, way, near, reach, s); far = h.far < 0 ? reach : h.far; return h.far < 0 ? half4(0) : half4(rayLight(h, from, way, s, f, lights, volume, shadowMap, soft), 1);
+}
+
+/// What a mirror on a solid surface shows: a = how much of the reflection the ray answers for.
+half4 rayMirror(float3 p, float3 n, half3 R, half rough, half even, half gloss, float dist, float2 px, half3 around, RayScene s, constant Frame& f, constant Light* lights, Volume volume, depth2d_array<float> shadowMap, texture2d<half> soft) {
+    half w = half(s.f.amount.x) * (1 - smoothstep(0.34h, 0.46h, even)) * smoothstep(0.03h, 0.08h, gloss) * half(1 - smoothstep(28.0, 42.0, dist)); if (w <= 0.01h) return 0;
+    float2 z = rayNoise(px, s.f); float a = z.x * 6.2831853; float3 way = normalize(float3(R) + rayBasis(float3(R)) * float3(float2(cos(a), sin(a)) * (sqrt(z.y) * float(rough * rough) * 0.7), 0));
+    float up = dot(way, n); if (up < 0.02) way = normalize(way + n * (0.02 - up)); float far;
+    half4 hit = raySee(p + n * (0.012 + 0.0015 * dist), way, 0.02, s.f.detail.y, s, f, lights, volume, shadowMap, soft, far);
+    return half4(hit.a > 0 ? min(hit.rgb, 8.0h) : mirrored(half3(way), rough, around, f), w);
+}
+
+/// Where a point of the picture lies in a texture that is larger than the part in use.
+template<typename T> float2 rayPlace(float2 uv, T t, constant Frame& f) { return uv * f.screen.xy / float2(t.get_width(), t.get_height()); }
+/// The solid picture with the light that `finish` adds to it. `at` counts in the solid picture.
+half3 rayPicture(float2 at, texture2d<half> scene, RayPicture q, constant Rays& rays, constant Frame& f) {
+    float2 b = rayPlace(at / (f.screen.xy * f.screen.zw), q.sun, f); half2 lit = q.lit.sample(clampSampler, b, level(0)).rg; half3 c = scene.sample(clampSampler, at, level(0)).rgb + q.sun.sample(clampSampler, b, level(0)).rgb * lit.x;
+    return rays.amount.w > 0 ? c + q.lamp.sample(clampSampler, b, level(0)).rgb * lit.y : c;
+}
+/// The mirror of water and wet stone. Where the ray lands on something the picture shows, the picture answers: it knows every detail.
+half4 rayReflection(float3 p, float3 R, float noise, RayScene s, constant Frame& f, constant Light* lights, Volume volume, depth2d_array<float> shadowMap, texture2d<half> soft, texture2d<half> scene, texture2d<half> depth, RayPicture q) {
+    half k = half(s.f.amount.x); half4 old = k < 1 ? traceReflection(p, R, noise, f, scene, depth) : half4(0); if (k <= 0) return old;
+    float3 from = p + float3(0, 0.02, 0); RayHit h = rayFind(from, R, 0.01, s.f.detail.y, s); half4 hit = 0;
+    if (h.far >= 0) {
+        float3 at = from + R * h.far; half sure = 0; half3 shown = 0; float4 c = f.viewProj * float4(at, 1); float2 uv = c.xy / c.w * float2(0.5, -0.5) + 0.5, used = f.screen.xy * f.screen.zw;
+        if (c.w > 0.2 && all(uv > 0) && all(uv < 1)) {
+            float gap = abs(c.w - float(depth.sample(pointSampler, uv * used).r)); float2 e = min(uv, 1 - uv); sure = half(smoothstep(0.0, 0.08, min(e.x, e.y)) * smoothstep(0.30 + 0.015 * c.w, 0.10 + 0.005 * c.w, gap));
+            if (sure > 0) shown = min(rayPicture(uv * used, scene, q, s.f, f), 24.0h);
+        }
+        hit = half4(sure > 0.98h ? shown : mix(rayLight(h, from, R, s, f, lights, volume, shadowMap, soft), shown, sure), 1);
+    }
+    return mix(old, hit, k);
+}
+
+/// The light of the scene's most important lamp alone, as `pointLights` counts it.
+half3 rayLamp(float3 p, half3 n, half wrap, constant Rays& rays) {
+    if (rays.amount.w <= 0) return 0;
+    float3 d = rays.lamp.xyz - p; float d2 = dot(d, d), r = rays.lamp.w; if (d2 > r * r) return 0;
+    half x = half(d2 / (r * r)), nl = dot(n, half3(d * rsqrt(max(d2, 1e-4)))); return half3(rays.lampColor.rgb) * ((1 - x) * (1 - x) / half(1 + d2 * 0.2) * saturate((nl + wrap) / (1 + wrap)) * half(rays.amount.w));
+}
+
+// MARK: - Screen passes
+
+struct RayPoint { float3 p, n; float z; };
+/// Where a pixel lies in the world and which way its surface faces, from the depth of its neighbours.
+RayPoint rayPoint(int2 p, depth2d<float> depth, constant Frame& f) {
+    int2 last = int2(f.screen.xy) - 1; RayPoint o; float raw = depth.read(uint2(p)); o.z = metres(raw); if (raw <= 0) { o.p = 0; o.n = float3(0, 1, 0); return o; }
+    #define AT(q) metres(depth.read(uint2(clamp(q, int2(0), last))))
+    float2 px = float2(p) + 0.5; float l = AT(p - int2(1, 0)), r = AT(p + int2(1, 0)), t = AT(p - int2(0, 1)), b = AT(p + int2(0, 1)), z = o.z; float3 P = cameraPoint(px, z, f);
+    float3 dx = abs(l - z) < abs(r - z) ? P - cameraPoint(px - float2(1, 0), l, f) : cameraPoint(px + float2(1, 0), r, f) - P;
+    float3 dy = abs(t - z) < abs(b - z) ? cameraPoint(px - float2(0, 1), t, f) - P : P - cameraPoint(px + float2(0, 1), b, f);
+    float3 N = normalize(cross(dx, dy)), x = f.cameraRight.xyz, y = f.cameraUp.xyz, back = cross(x, y);
+    o.n = x * N.x + y * N.y + back * N.z; o.p = f.camera.xyz + x * P.x + y * P.y + back * P.z; return o;
+}
+
+/// How the first pass writes what a ray met: 1 = nothing, less = something, and the width of its half shade in pixels / 32.
+half rayMark(bool open, half width) { return open ? 1.0h : saturate(width) * 0.9h; }
+/// Reached by the sun, width, reached by the lamp, width.
+half4 rayMarks(half4 c) { bool2 open = c.rg > 0.95h; return half4(open.x ? 1 : 0, open.x ? 0 : c.r / 0.9h, open.y ? 1 : 0, open.y ? 0 : c.g / 0.9h); }
+/// One ray per pixel towards the sun's disc and one towards the lamp.
+kernel void rayShadows(uint2 at [[thread_position_in_grid]], constant Frame& f [[buffer(1)]], constant Rays& rays [[buffer(10)]], RayWorld world [[buffer(9)]],
+                       depth2d<float> depth [[texture(0)]], texture2d<half> sun [[texture(1)]], texture2d<half> lamp [[texture(2)]], texture2d<half, access::write> out [[texture(3)]], depth2d_array<float> shadowMap [[texture(4)]]) {
+    if (any(at >= uint2(f.screen.xy))) return;
+    bool a = any(sun.read(at).rgb > 0), b = rays.amount.w > 0 && any(lamp.read(at).rgb > 0); half2 o = 1;
+    if (a || b) {
+        RayPoint q = rayPoint(int2(at), depth, f); float2 z = rayNoise(float2(at) + 0.5, rays); float turn = z.x * 6.2831853, size = sqrt(z.y), metre = 1 / (q.z * f.cameraUp.w * 32); float2 disc = float2(cos(turn), sin(turn)) * size;
+        float3 from = q.p + q.n * (0.030 + 0.0016 * q.z);
+        if (a) {
+            float3 way = normalize(f.sunDir.xyz + rayBasis(f.sunDir.xyz) * float3(disc * rays.detail.x, 0)); float d = rayBlocked(from, way, 0.01, 60, kRayStill | kRayMoving | kRayBody, world);
+            if (d < 0) {                                                                                // the shadow map knows what stands farther off
+                float3 s = (f.shadow1 * float4(from + f.sunDir.xyz * 60 + rayBasis(f.sunDir.xyz) * float3(disc * 0.5, 0), 1)).xyz; if (all(s.xy > 0.01) && all(s.xy < 0.99) && s.z < 1 && shadowMap.sample_compare(shadowSampler, s.xy, uint(f.quality.w), max(s.z, 0.0005), level(0)) < 0.5) d = 0.5 / rays.detail.x;
+            }
+            if (d >= 0) o.x = rayMark(false, half(saturate(d * rays.detail.x * metre)));
+        }
+        if (b) {
+            float3 to = rays.lamp.xyz - from; float far = length(to); to /= far; float3 goal = rays.lamp.xyz + rayBasis(to) * float3(disc * rays.lampColor.w, 0) - from; float l = length(goal), d = rayBlocked(from, goal / l, 0.02, max(l - rays.detail.z, 0.03), kRayStill | kRayMoving | kRayBody, world);
+            if (d >= 0) o.y = rayMark(false, half(saturate(rays.lampColor.w * d / max(l - d, 0.1) * metre)));
+        }
+    }
+    out.write(half4(o, 0, 0), at);
+}
+/// Joins this frame's rays with the last frames'. Where all neighbours agree there is no half shade and nothing old may linger, so nothing trails behind a runner.
+kernel void rayShadowsJoin(uint2 at [[thread_position_in_grid]], constant Frame& f [[buffer(1)]], constant Rays& rays [[buffer(10)]], texture2d<half> now [[texture(0)]], texture2d<half> old [[texture(1)]],
+                           texture2d<half> distance [[texture(2)]], texture2d<half> before [[texture(3)]], texture2d<half> motion [[texture(4)]], texture2d<half, access::write> out [[texture(5)]]) {
+    int2 size = int2(f.screen.xy), p = int2(at); if (any(p >= size)) return;
+    half4 c = rayMarks(now.read(at)), lo = c, hi = c, sum = c; half wide = max(c.y, c.w);
+    for (int i = 0; i < 8; i++) { int k = i < 4 ? i : i + 1; int2 o = int2(k % 3, k / 3) - 1; half4 s = rayMarks(now.read(uint2(clamp(p + o * 2, int2(0), size - 1)))); lo = min(lo, s); hi = max(hi, s); sum += s; wide = max(wide, max(s.y, s.w)); }
+    half4 mean = sum / 9, o = half4(mix(c.x, mean.x, 0.5h), hi.y, mix(c.z, mean.z, 0.5h), hi.w);
+    if (all(lo.xz == hi.xz)) o = half4(c.x, hi.y, c.z, hi.w); else if (rays.reset.x == 0) {
+        float2 uv = (float2(at) + 0.5) / f.screen.xy + float2(motion.read(at).rg);
+        if (all(uv > 0) && all(uv < 1)) {
+            half z = distance.read(at).r, y = before.read(uint2(uv * f.screen.xy * 0.5)).r;
+            if (abs(z - y) < 0.06h * z + 0.1h) { half4 h = clamp(old.sample(clampSampler, rayPlace(uv, old, f), level(0)), lo, hi); o.xz = mix(h.xz, o.xz, 0.14h); o.yw = max(o.yw, h.yw * 0.8h); }
+        }
+    }
+    out.write(o, at);
+}
+/// Smooths the half shade: wide where the blocker is far away, not at all where things touch.
+kernel void rayShadowsSmooth(uint2 at [[thread_position_in_grid]], constant Frame& f [[buffer(1)]], constant Rays& rays [[buffer(10)]], texture2d<half> src [[texture(0)]], texture2d<half> distance [[texture(1)]],
+                             texture2d<half, access::write> out [[texture(2)]], texture2d<half, access::write> keep [[texture(3)]]) {
+    int2 size = int2(f.screen.xy), p = int2(at); if (any(p >= size)) return;
+    half4 c = src.read(at); half z = distance.read(at).r; if (all((at & 1) == 0)) keep.write(half4(z), at / 2); float reach = clamp(float(max(c.y, c.w)) * 32 * 0.7, 0.0, 12.0);
+    if (reach > 0.8 && z < 1500) {
+        half dx = half(0.5) * (distance.read(uint2(min(p.x + 1, size.x - 1), p.y)).r - distance.read(uint2(max(p.x - 1, 0), p.y)).r), dy = half(0.5) * (distance.read(uint2(p.x, min(p.y + 1, size.y - 1))).r - distance.read(uint2(p.x, max(p.y - 1, 0))).r), slack = 0.004h * z + 0.02h;
+        if (abs(dx) > 0.1h * z) dx = 0; if (abs(dy) > 0.1h * z) dy = 0; half2 sum = c.xz, total = 1; float turn = ign(float2(at) + rays.detail.w * 5.6) * 6.2831853; half2 room = half2(c.y, c.w) * 32 * 0.7h;
+        for (int i = 0; i < 10; i++) {
+            float2 o = spiral(i, 10, turn) * reach; int2 q = clamp(p + int2(round(o)), int2(0), size - 1); half4 s = src.read(uint2(q)); half2 d = half2(q - p);
+            half w = saturate(1 - abs(distance.read(uint2(q)).r - z - d.x * dx - d.y * dy) / (slack + 0.15h * abs(d.x * dx + d.y * dy))); half2 v = w * select(half2(0), half2(1), half(length(o)) <= room + 0.75h); sum += s.xz * v; total += v;
+        }
+        c.xz = sum / total;
+    }
+    out.write(half4(c.x, c.z, 0, 0), at);
+}
+
+/// One ray per pixel of a half-size picture into the half space above the surface. The result multiplies the sky light the solid picture already has: how much of it gets here,
+/// plus what the thing in the way throws back. Never far from 1, so no speck of it can flare up.
+kernel void rayAmbient(uint2 at [[thread_position_in_grid]], constant Frame& f [[buffer(1)]], RayScene s, constant Light* lights [[buffer(5)]], texture2d<half> soft [[texture(0)]], depth2d_array<float> shadowMap [[texture(2)]], Volume volume,
+                       depth2d<float> depth [[texture(8)]], texture2d<half, access::write> out [[texture(9)]]) {
+    int2 size = (int2(f.screen.xy) + 1) / 2, p = min(int2(at) * 2, int2(f.screen.xy) - 1); if (any(int2(at) >= size)) return;
+    RayPoint q = rayPoint(p, depth, f); if (q.z > 90) { out.write(half4(1), at); return; }
+    half3 sky = max(aroundAt(q.p, half3(q.n), f, volume).light, 0.012h), sum = 0; int rays = int(s.f.reset.y); float reach = 7;
+    for (int i = 0; i < rays; i++) {
+        float2 z = fract(rayNoise(float2(at) + 0.5, s.f) + float2(0.5, 0.31) * i); float a = z.x * 6.2831853, r = sqrt(z.y); float3 way = rayBasis(q.n) * float3(cos(a) * r, sin(a) * r, sqrt(1 - z.y)); float far;
+        half4 hit = raySee(q.p + q.n * (0.030 + 0.0016 * q.z), way, 0.01, reach, s, f, lights, volume, shadowMap, soft, far);
+        sum += hit.a > 0 ? mix(min(hit.rgb / sky, 3.0h), 1.0h, half(smoothstep(reach * 0.3, reach, far))) : 1.0h;
+    }
+    out.write(half4(sum / rays, 1), at);
+}
+/// Distance at a pixel of a half-size picture.
+half rayFar(int2 p, texture2d<half> distance, constant Frame& f) { return distance.read(uint2(clamp(p * 2, int2(0), int2(f.screen.xy) - 1))).r; }
+kernel void rayAmbientJoin(uint2 at [[thread_position_in_grid]], constant Frame& f [[buffer(1)]], constant Rays& rays [[buffer(10)]], texture2d<half> now [[texture(0)]], texture2d<half> old [[texture(1)]], texture2d<half> distance [[texture(2)]],
+                           texture2d<half> before [[texture(3)]], texture2d<half> motion [[texture(4)]], texture2d<half, access::write> out [[texture(5)]]) {
+    int2 size = (int2(f.screen.xy) + 1) / 2, p = int2(at); if (any(p >= size)) return;
+    half3 c = now.read(at).rgb, m = 0, v = 0; half n = 0, z = rayFar(p, distance, f);
+    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) { int2 q = clamp(p + int2(x, y) * 2, int2(0), size - 1); if (abs(rayFar(q, distance, f) - z) > 0.06h * z + 0.05h) continue; half3 s = now.read(uint2(q)).rgb; m += s; v += s * s; n += 1; }
+    m /= max(n, 1.0h); v = sqrt(max(v / max(n, 1.0h) - m * m, 0.0h)); half3 o = m;                    // nothing to go on: the neighbours' mean
+    if (rays.reset.x == 0) {
+        float2 uv = (float2(at) + 0.5) / float2(size) + float2(motion.read(min(at * 2, uint2(f.screen.xy) - 1)).rg);
+        if (all(uv > 0) && all(uv < 1) && abs(before.read(uint2(uv * float2(size))).r - z) < 0.05h * z + 0.08h)
+            o = mix(clamp(old.sample(clampSampler, uv * float2(size) / float2(old.get_width(), old.get_height()), level(0)).rgb, m - v - 0.03h, m + v + 0.03h), mix(m, c, 0.5h), 0.07h);
+    }
+    out.write(half4(o, 1), at);
+}
+kernel void rayAmbientSmooth(uint2 at [[thread_position_in_grid]], constant Frame& f [[buffer(1)]], constant int& gap [[buffer(0)]], texture2d<half> src [[texture(0)]], texture2d<half> distance [[texture(1)]], texture2d<half, access::write> out [[texture(2)]]) {
+    int2 size = (int2(f.screen.xy) + 1) / 2, p = int2(at); if (any(p >= size)) return;
+    half z = rayFar(p, distance, f), total = 1, dx = 0.5h * (rayFar(p + int2(1, 0), distance, f) - rayFar(p - int2(1, 0), distance, f)), dy = 0.5h * (rayFar(p + int2(0, 1), distance, f) - rayFar(p - int2(0, 1), distance, f)); half3 sum = src.read(at).rgb;
+    if (abs(dx) > 0.08h * z) dx = 0; if (abs(dy) > 0.08h * z) dy = 0;
+    for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {
+        if (x == 0 && y == 0) continue;
+        int2 q = clamp(p + int2(x, y) * gap, int2(0), size - 1), o = q - p; half slope = half(o.x) * dx + half(o.y) * dy, w = exp(-half(x * x + y * y) * 0.22h) * saturate(1 - abs(rayFar(q, distance, f) - z - slope) / (0.008h * z + 0.01h + 0.2h * abs(slope)));
+        sum += src.read(uint2(q)).rgb * w; total += w;
+    }
+    out.write(half4(sum / total, 1), at);
+}
+/// `ambient` at full size, without crossing edges.
+half3 rayAmbientAt(uint2 p, half z, texture2d<half> ambient, texture2d<half> distance, constant Frame& f) {
+    int2 base = int2(p) / 2, last = (int2(f.screen.xy) + 1) / 2 - 1, odd = int2(p & 1); half3 sum = 0; half total = 1e-4h;
+    for (int i = 0; i < 4; i++) { int2 o(i & 1, i >> 1), q = min(base + o * odd, last); half w = 1 / (0.01h + abs(rayFar(q, distance, f) - z) / (0.02h * z + 0.01h)); sum += ambient.read(uint2(q)).rgb * w; total += w; }
+    return sum / total;
+}
+
+/// Bends a character for the rays: positions only, its face at rest.
+struct RayBone { float4 a, b, c; };
+kernel void raySkin(uint vid [[thread_position_in_grid]], const device Vertex* verts [[buffer(0)]], const device Skin* skin [[buffer(1)]], const device RayBone* bones [[buffer(2)]], device packed_float3* out [[buffer(3)]]) {
+    float3 p = verts[vid].position.xyz, o = 0; Skin s = skin[vid]; float4 w = float4(s.weights); w /= max(w.x + w.y + w.z + w.w, 1.0);
+    for (int k = 0; k < 4; k++) if (w[k] > 0) { RayBone b = bones[s.joints[k]]; o += w[k] * rowsPoint(b.a, b.b, b.c, p); }
+    out[vid] = packed_float3(o);
+}
+#endif
